@@ -1376,6 +1376,9 @@ static void wl_cfg_sta_work(struct work_struct *work)
 static void wl_cfg_sta_event(struct wl_cfg *cfg, struct net_device *dev,
 	const struct wl_cfg_event *ev)
 {
+	if (ev->type == WLC_E_SET_SSID || ev->type == WLC_E_LINK)
+		netdev_info(dev, "cliente: evento %u status %u reason %u flags 0x%x %pM\n",
+			ev->type, ev->status, ev->reason, ev->flags, ev->addr);
 	switch (ev->type) {
 	case WLC_E_LINK:
 		if (ev->flags & 1) {
