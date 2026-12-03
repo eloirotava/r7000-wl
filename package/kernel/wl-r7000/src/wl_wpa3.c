@@ -13,9 +13,16 @@
  *                                     sintetico (ver wl_wpa3_sae_done).
  *  wlc_akm_ie.o -> bcmwpa_akm2WPAauth: AKM 8 (SAE) aceito como PSK; o
  *                                     4-way e do hostapd de qualquer modo.
- *  wlc_akm_ie.o -> wlc_iem_add_build_fn_mft: RSN IE de beacon/probe resp
- *                                     passa a ser o do hostapd quando ele
- *                                     pede SAE ou MFP.
+ *  wlc_akm_ie.o -> wlc_iem_add_build_fn_mft: RSN IE (+ RSNXE) de beacon e
+ *                                     probe resp passa a ser o do hostapd
+ *                                     quando ele pede SAE, MFP ou RSNXE.
+ *  wlc_akm_ie.o -> wlc_iem_add_parse_fn_mft: o parser do RSN IE do
+ *                                     (Re)Assoc Request so aceita AKM 1/2
+ *                                     em linha; com SAE recebe uma copia
+ *                                     com AKM 8 -> 2.
+ *
+ * No Commit o scb do cliente e criado (wlc_scblookup): o wlc_recv acha o
+ * bsscfg dos Auth com seq != 1 pelo scb, senao o Confirm e descartado.
  *
  * Os frames de Auth que o hostapd manda (mgmt_tx) saem por
  * wlc_frame_get_mgmt + wlc_sendmgmt.  Quando sai o Confirm com sucesso, um
