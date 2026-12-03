@@ -1242,8 +1242,9 @@ void wl_cfg_event(struct wl_cfg *cfg, struct wl_if *wlif,
 	if (!cfg)
 		return;
 	if (ev->type == WLC_E_SCAN_COMPLETE) {
-		if (cfg->scan_req)
-			mod_delayed_work(system_wq, &cfg->scan_work, 0);
+		/* mod_delayed_work e GPL-only; o wl.ko nao e GPL */
+		if (cfg->scan_req && cancel_delayed_work(&cfg->scan_work))
+			schedule_delayed_work(&cfg->scan_work, 0);
 		return;
 	}
 	if (!wlif)
