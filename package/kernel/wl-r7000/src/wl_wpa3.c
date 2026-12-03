@@ -498,7 +498,8 @@ static bool wl_pmf_robust_cat(u8 cat)
 }
 
 /*
- * f: cabecalho(24) | CCMP(8) | cifrado | MIC(8).  Sucesso: devolve 1 e
+ * f: cabecalho(24) | CCMP(8) | cifrado | MIC(8) | FCS(4) (o wlc_recv
+ * recebe com FCS e o tira depois).  Sucesso: devolve 1 e
  * deixa em f+8 o cabecalho sem o bit Protected seguido do corpo em claro.
  */
 int wl_wpa3_rx_mgmt(u8 *f, unsigned int len);
@@ -507,13 +508,13 @@ int wl_wpa3_rx_mgmt(u8 *f, unsigned int len)
 {
 	u8 nonce[13], aad[22], pt[PMF_BODY_MAX + 8];
 	struct wl_pmf_sta *s;
-	unsigned int dl = len - 32;
+	unsigned int dl = len - 32 - 4;		/* sem o FCS */
 	unsigned long fl;
 	u64 pn;
 	int ret = 0;
 
-	if (!wl_pmf_subtype(f[0]) || is_multicast_ether_addr(f + 4) ||
-	    dl < 8 || dl > PMF_BODY_MAX + 8 || !(f[27] & 0x20))
+	if (len < 32 + 4 + 8 || !wl_pmf_subtype(f[0]) ||
+	    is_multicast_ether_addr(f + 4) || dl > PMF_BODY_MAX + 8 || !(f[27] & 0x20))
 		return 0;
 	pn = (u64)f[24] | (u64)f[25] << 8 | (u64)f[28] << 16 |
 		(u64)f[29] << 24 | (u64)f[30] << 32 | (u64)f[31] << 40;
