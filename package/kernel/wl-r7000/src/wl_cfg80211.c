@@ -548,7 +548,10 @@ static void wl_cfg_rsn_override(struct wl_vif *vif, const u8 *tail,
 	size_t tail_len)
 {
 	const u8 *ie = cfg80211_find_ie(WLAN_EID_RSN, tail, tail_len);
+	const u8 *rsnx = cfg80211_find_ie(WLAN_EID_RSNX, tail, tail_len);
 	const u8 *pos, *end;
+	u8 buf[2 * (2 + 255)];
+	size_t len = 0;
 	bool want = false;
 	int n;
 
@@ -572,7 +575,18 @@ static void wl_cfg_rsn_override(struct wl_vif *vif, const u8 *tail,
 		if (pos + 2 <= end && (pos[0] & 0xc0))
 			want = true;
 	}
-	wl_wpa3_set_rsn(vif->bsscfg, want ? ie : NULL);
+	/* RSNXE (H2E do SAE etc.): o nucleo nao o conhece; vai junto */
+	if (ie && rsnx)
+		want = true;
+	if (want) {
+		memcpy(buf, ie, 2 + ie[1]);
+		len = 2 + ie[1];
+		if (rsnx) {
+			memcpy(buf + len, rsnx, 2 + rsnx[1]);
+			len += 2 + rsnx[1];
+		}
+	}
+	wl_wpa3_set_rsn(vif->bsscfg, buf, len);
 }
 
 static int wl_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,

@@ -95,7 +95,9 @@ void *wlh_wlc_sendauth(void *bsscfg, void *a1, void *a2, void *a3,
 
 struct wpa3_bss {
 	void	*bsscfg;
-	u8	rsn[2 + 255];	/* RSN IE do hostapd (0 = usa o do nucleo) */
+	/* RSN IE (+ RSNXE) do hostapd; rsn_len 0 = usa o do nucleo */
+	u8	rsn[2 * (2 + 255)];
+	u16	rsn_len;
 	/* ultimo Auth SAE recebido: contexto do wlc_ap_authresp */
 	void		*ap;
 	unsigned long	a6, a7;
@@ -130,18 +132,18 @@ static struct wpa3_bss *wpa3_find(void *bsscfg, bool create)
 	return &wpa3_bss[free];
 }
 
-void wl_wpa3_set_rsn(void *bsscfg, const u8 *ie)
+void wl_wpa3_set_rsn(void *bsscfg, const u8 *ies, size_t len)
 {
 	struct wpa3_bss *b;
 	unsigned long flags;
 
+	if (len > sizeof(b->rsn))
+		len = 0;
 	spin_lock_irqsave(&wpa3_lock, flags);
-	b = wpa3_find(bsscfg, ie != NULL);
+	b = wpa3_find(bsscfg, len != 0);
 	if (b) {
-		if (ie)
-			memcpy(b->rsn, ie, 2 + ie[1]);
-		else
-			b->rsn[1] = 0;
+		memcpy(b->rsn, ies, len);
+		b->rsn_len = len;
 	}
 	spin_unlock_irqrestore(&wpa3_lock, flags);
 }
@@ -176,8 +178,8 @@ static int wpa3_rsn_calc(void *ctx, void *data)
 {
 	struct wpa3_bss *b = wpa3_find(IEM_DATA_CFG(data), false);
 
-	if (b && b->rsn[1])
-		return 2 + b->rsn[1];
+	if (b && b->rsn_len)
+		return b->rsn_len;
 	return orig_rsn_calc(ctx, data);
 }
 
@@ -185,10 +187,10 @@ static int wpa3_rsn_build(void *ctx, void *data)
 {
 	struct wpa3_bss *b = wpa3_find(IEM_DATA_CFG(data), false);
 
-	if (b && b->rsn[1]) {
-		if (IEM_DATA_LEN(data) < 2u + b->rsn[1])
+	if (b && b->rsn_len) {
+		if (IEM_DATA_LEN(data) < b->rsn_len)
 			return -1;	/* BCME_ERROR */
-		memcpy(IEM_DATA_BUF(data), b->rsn, 2 + b->rsn[1]);
+		memcpy(IEM_DATA_BUF(data), b->rsn, b->rsn_len);
 		return 0;
 	}
 	return orig_rsn_build(ctx, data);

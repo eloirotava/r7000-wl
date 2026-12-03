@@ -166,8 +166,8 @@ int wl_cfg_locked(struct wl_info *wl, int (*fn)(void *arg), void *arg);
 void *wl_cfg_bsscfg(struct wl_if *wlif);
 
 /* ---- SAE/WPA3 (wl_wpa3.c) ---- */
-/* RSN IE do hostapd no beacon/probe resp deste bsscfg (NULL = do nucleo) */
-void wl_wpa3_set_rsn(void *bsscfg, const u8 *ie);
+/* RSN IE (+ RSNXE) do hostapd no beacon/probe resp (len 0 = do nucleo) */
+void wl_wpa3_set_rsn(void *bsscfg, const u8 *ies, size_t len);
 void wl_wpa3_forget(void *bsscfg);
 /* frame 802.11 completo -> ar; com a trava do nucleo */
 int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len);
