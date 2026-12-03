@@ -1,0 +1,1004 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * wl_cfg80211.c - interface cfg80211/nl80211 para o wl 7.14 (R7000).
+ *
+ * Faz o radio aparecer no OpenWrt como um phy FullMAC comum (igual ao
+ * brcmfmac): hostapd (driver nl80211, AP SME no dispositivo), iw, netifd
+ * e LuCI sem nada especifico do wl.  O nucleo continua dono do MLME
+ * (beacon, auth/assoc); o hostapd faz o 4-way/802.1X pelos EAPOL que o
+ * nucleo entrega na netdev e devolve as chaves por add_key.
+ *
+ * Fala com o nucleo so por wl_cfg.h (ioctls/iovars), sem headers Broadcom.
+ */
+
+#include <linux/module.h>
+#include <linux/netdevice.h>
+#include <linux/etherdevice.h>
+#include <linux/ieee80211.h>
+#include <linux/slab.h>
+#include <net/cfg80211.h>
+
+#include "wl_cfg.h"
+
+#define WL_CFG_MAX_BSS		8
+
+struct wl_vif {
+	struct wireless_dev	wdev;
+	struct wl_cfg		*cfg;
+	struct wl_if		*wlif;
+	int			bssidx;
+	bool			ap_up;
+	struct wl_cfg_ssid	ssid;
+};
+
+struct wl_cfg {
+	struct wiphy		*wiphy;
+	struct wl_info		*wl;
+	struct wl_vif		*vif[WL_CFG_MAX_BSS];
+	u32			chanspec;	/* chanspec em uso (0 = nenhum) */
+	bool			radio_cfg;	/* ap/infra/pktc ja aplicados */
+	bool			mbss;
+	char			country[4];
+	bool			country_pending;
+	struct ieee80211_supported_band band2g;
+	struct ieee80211_supported_band band5g;
+};
+
+static int ccrev = -1;
+module_param(ccrev, int, 0644);
+MODULE_PARM_DESC(ccrev, "revisao do codigo de pais no CLM do wl (-1 = padrao)");
+
+/* ---------------- canais e capacidades ---------------- */
+
+#define CHAN2G(_c, _f) { .band = NL80211_BAND_2GHZ, .center_freq = (_f), \
+	.hw_value = (_c), .max_power = 30 }
+#define CHAN5G(_c) { .band = NL80211_BAND_5GHZ, \
+	.center_freq = 5000 + 5 * (_c), .hw_value = (_c), .max_power = 30 }
+
+static const struct ieee80211_channel wl_chan2g[] = {
+	CHAN2G(1, 2412), CHAN2G(2, 2417), CHAN2G(3, 2422), CHAN2G(4, 2427),
+	CHAN2G(5, 2432), CHAN2G(6, 2437), CHAN2G(7, 2442), CHAN2G(8, 2447),
+	CHAN2G(9, 2452), CHAN2G(10, 2457), CHAN2G(11, 2462), CHAN2G(12, 2467),
+	CHAN2G(13, 2472),
+};
+
+static const struct ieee80211_channel wl_chan5g[] = {
+	CHAN5G(36), CHAN5G(40), CHAN5G(44), CHAN5G(48),
+	CHAN5G(52), CHAN5G(56), CHAN5G(60), CHAN5G(64),
+	CHAN5G(100), CHAN5G(104), CHAN5G(108), CHAN5G(112),
+	CHAN5G(116), CHAN5G(120), CHAN5G(124), CHAN5G(128),
+	CHAN5G(132), CHAN5G(136), CHAN5G(140), CHAN5G(144),
+	CHAN5G(149), CHAN5G(153), CHAN5G(157), CHAN5G(161), CHAN5G(165),
+};
+
+/* taxas em unidades de 100 kbit/s; hw_value = taxa em 500 kbit/s */
+#define RATE(_r, _f) { .bitrate = (_r), .hw_value = (_r) / 5, .flags = (_f) }
+static const struct ieee80211_rate wl_rates[] = {
+	RATE(10, 0), RATE(20, IEEE80211_RATE_SHORT_PREAMBLE),
+	RATE(55, IEEE80211_RATE_SHORT_PREAMBLE),
+	RATE(110, IEEE80211_RATE_SHORT_PREAMBLE),
+	RATE(60, 0), RATE(90, 0), RATE(120, 0), RATE(180, 0),
+	RATE(240, 0), RATE(360, 0), RATE(480, 0), RATE(540, 0),
+};
+#define WL_RATES_A	(wl_rates + 4)
+#define WL_N_RATES_A	8
+
+static const u32 wl_cipher_suites[] = {
+	WLAN_CIPHER_SUITE_WEP40,
+	WLAN_CIPHER_SUITE_WEP104,
+	WLAN_CIPHER_SUITE_TKIP,
+	WLAN_CIPHER_SUITE_CCMP,
+};
+
+static const struct ieee80211_iface_limit wl_if_limits[] = {
+	{ .max = WL_CFG_MAX_BSS, .types = BIT(NL80211_IFTYPE_AP) },
+};
+
+static const struct ieee80211_iface_combination wl_if_comb[] = {
+	{
+		.limits = wl_if_limits,
+		.n_limits = ARRAY_SIZE(wl_if_limits),
+		.max_interfaces = WL_CFG_MAX_BSS,
+		.num_different_channels = 1,
+		.beacon_int_infra_match = true,
+	},
+};
+
+/* BCM4360: 3x3, HT40, VHT80 */
+static void wl_cfg_set_caps(struct ieee80211_supported_band *b, bool vht)
+{
+	struct ieee80211_sta_ht_cap *ht = &b->ht_cap;
+
+	ht->ht_supported = true;
+	ht->cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_20 |
+		IEEE80211_HT_CAP_SGI_40 | IEEE80211_HT_CAP_DSSSCCK40 |
+		IEEE80211_HT_CAP_LDPC_CODING | IEEE80211_HT_CAP_TX_STBC |
+		(1 << IEEE80211_HT_CAP_RX_STBC_SHIFT) |
+		IEEE80211_HT_CAP_MAX_AMSDU;
+	ht->ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K;
+	ht->ampdu_density = IEEE80211_HT_MPDU_DENSITY_8;
+	ht->mcs.rx_mask[0] = 0xff;
+	ht->mcs.rx_mask[1] = 0xff;
+	ht->mcs.rx_mask[2] = 0xff;
+	ht->mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+
+	if (vht) {
+		struct ieee80211_sta_vht_cap *v = &b->vht_cap;
+		u16 map = 0;
+		int i;
+
+		for (i = 0; i < 8; i++)
+			map |= (i < 3 ? IEEE80211_VHT_MCS_SUPPORT_0_9 :
+				IEEE80211_VHT_MCS_NOT_SUPPORTED) << (2 * i);
+		v->vht_supported = true;
+		v->cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454 |
+			IEEE80211_VHT_CAP_SHORT_GI_80 |
+			IEEE80211_VHT_CAP_RXLDPC | IEEE80211_VHT_CAP_TXSTBC |
+			IEEE80211_VHT_CAP_RXSTBC_1 |
+			IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
+			(7 << IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT);
+		v->vht_mcs.rx_mcs_map = cpu_to_le16(map);
+		v->vht_mcs.tx_mcs_map = cpu_to_le16(map);
+	}
+}
+
+static int wl_cfg_bands(struct wl_cfg *cfg)
+{
+	struct wiphy *wiphy = cfg->wiphy;
+	u32 list[4] = { 0 };
+	struct ieee80211_channel *ch;
+	int err, i, n2 = 0, n5 = 0;
+
+	err = wl_cfg_ioctl(wl_cfg_primary(cfg->wl), WLC_GET_BANDLIST, list,
+		sizeof(list));
+	if (err)
+		return err;
+	for (i = 1; i <= list[0] && i < ARRAY_SIZE(list); i++) {
+		if (list[i] == WLC_BAND_2G)
+			n2 = 1;
+		else if (list[i] == WLC_BAND_5G)
+			n5 = 1;
+	}
+
+	if (n2) {
+		ch = kmemdup(wl_chan2g, sizeof(wl_chan2g), GFP_KERNEL);
+		if (!ch)
+			return -ENOMEM;
+		cfg->band2g.band = NL80211_BAND_2GHZ;
+		cfg->band2g.channels = ch;
+		cfg->band2g.n_channels = ARRAY_SIZE(wl_chan2g);
+		cfg->band2g.bitrates = (struct ieee80211_rate *)wl_rates;
+		cfg->band2g.n_bitrates = ARRAY_SIZE(wl_rates);
+		wl_cfg_set_caps(&cfg->band2g, false);
+		wiphy->bands[NL80211_BAND_2GHZ] = &cfg->band2g;
+	}
+	if (n5) {
+		ch = kmemdup(wl_chan5g, sizeof(wl_chan5g), GFP_KERNEL);
+		if (!ch)
+			return -ENOMEM;
+		cfg->band5g.band = NL80211_BAND_5GHZ;
+		cfg->band5g.channels = ch;
+		cfg->band5g.n_channels = ARRAY_SIZE(wl_chan5g);
+		cfg->band5g.bitrates = (struct ieee80211_rate *)WL_RATES_A;
+		cfg->band5g.n_bitrates = WL_N_RATES_A;
+		wl_cfg_set_caps(&cfg->band5g, true);
+		wiphy->bands[NL80211_BAND_5GHZ] = &cfg->band5g;
+	}
+	return (n2 || n5) ? 0 : -ENODEV;
+}
+
+/* ---------------- utilitarios ---------------- */
+
+static inline struct wl_vif *wdev_to_vif(struct wireless_dev *wdev)
+{
+	return container_of(wdev, struct wl_vif, wdev);
+}
+
+static struct wl_vif *ndev_to_vif(struct net_device *dev)
+{
+	return dev->ieee80211_ptr ? wdev_to_vif(dev->ieee80211_ptr) : NULL;
+}
+
+static bool wl_cfg_any_ap_up(struct wl_cfg *cfg)
+{
+	int i;
+
+	for (i = 0; i < WL_CFG_MAX_BSS; i++)
+		if (cfg->vif[i] && cfg->vif[i]->ap_up)
+			return true;
+	return false;
+}
+
+/* chandef -> chanspec do wl (d11ac) */
+static u32 wl_cfg_chanspec(const struct cfg80211_chan_def *c)
+{
+	u32 ch = c->chan->hw_value, band, cs, sb = 0, center;
+
+	band = c->chan->band == NL80211_BAND_2GHZ ? WL_CHANSPEC_BAND_2G :
+		WL_CHANSPEC_BAND_5G;
+	switch (c->width) {
+	case NL80211_CHAN_WIDTH_40:
+		center = ieee80211_frequency_to_channel(c->center_freq1);
+		sb = ch > center ? 1 : 0;	/* LU : LL */
+		cs = center | WL_CHANSPEC_BW_40;
+		break;
+	case NL80211_CHAN_WIDTH_80:
+		center = ieee80211_frequency_to_channel(c->center_freq1);
+		/* sub-banda de controle: LL, LU, UL, UU (de 4 em 4 canais) */
+		sb = (ch + 6 - center) / 4;
+		cs = center | WL_CHANSPEC_BW_80;
+		break;
+	default:
+		cs = ch | WL_CHANSPEC_BW_20;
+		break;
+	}
+	return cs | band | (sb << WL_CHANSPEC_CTL_SB_SHIFT);
+}
+
+/* liga/desliga um BSS no nucleo ("bss" leva {indice, valor} no dado) */
+static int wl_cfg_bss_updown(struct wl_cfg *cfg, int bssidx, bool up)
+{
+	s32 v[2] = { bssidx, up };
+
+	return wl_cfg_iovar(wl_cfg_primary(cfg->wl), "bss", v, sizeof(v), true);
+}
+
+static int wl_cfg_apply_country(struct wl_cfg *cfg)
+{
+	struct {
+		char	abbrev[4];
+		s32	rev;
+		char	ccode[4];
+	} c = { .rev = ccrev };
+
+	if (!cfg->country_pending)
+		return 0;
+	memcpy(c.abbrev, cfg->country, 3);
+	memcpy(c.ccode, cfg->country, 3);
+	cfg->country_pending = false;
+	return wl_cfg_iovar(wl_cfg_primary(cfg->wl), "country", &c, sizeof(c),
+		true);
+}
+
+/*
+ * Config do radio que o nucleo so aceita em down (o mesmo que o
+ * broadcom.sh fazia): AP, infra, pktc 0 (com packet chaining o
+ * wlc_rxframe_chainable le NULL no 1o trafego WPA e da panic), mbss.
+ */
+static int wl_cfg_radio_cfg(struct wl_cfg *cfg)
+{
+	struct wl_if *p = wl_cfg_primary(cfg->wl);
+
+	wl_cfg_ioctl_int(p, WLC_DOWN, 0);
+	wl_cfg_ioctl_int(p, WLC_SET_AP, 1);
+	wl_cfg_ioctl_int(p, WLC_SET_INFRA, 1);
+	wl_cfg_iovar_int(p, "pktc", 0);
+	wl_cfg_iovar_int(p, "mbss", cfg->mbss);
+	wl_cfg_apply_country(cfg);
+	cfg->radio_cfg = true;
+	return 0;
+}
+
+/* religa os BSS que estavam no ar depois de um down do radio */
+static void wl_cfg_reup(struct wl_cfg *cfg)
+{
+	struct wl_if *p = wl_cfg_primary(cfg->wl);
+	struct wl_vif *vif;
+	int i;
+
+	wl_cfg_ioctl_int(p, WLC_UP, 0);
+	for (i = 0; i < WL_CFG_MAX_BSS; i++) {
+		vif = cfg->vif[i];
+		if (!vif || !vif->ap_up)
+			continue;
+		if (i == 0)
+			wl_cfg_ioctl(vif->wlif, WLC_SET_SSID, &vif->ssid,
+				sizeof(vif->ssid));
+		else
+			wl_cfg_bss_updown(cfg, i, true);
+	}
+}
+
+/* ---------------- interfaces ---------------- */
+
+static struct wl_vif *wl_cfg_vif_alloc(struct wl_cfg *cfg, struct wl_if *wlif,
+	int bssidx, enum nl80211_iftype type)
+{
+	struct wl_vif *vif = kzalloc(sizeof(*vif), GFP_KERNEL);
+	struct net_device *dev = wl_cfg_ifdev(wlif);
+
+	if (!vif)
+		return NULL;
+	vif->cfg = cfg;
+	vif->wlif = wlif;
+	vif->bssidx = bssidx;
+	vif->wdev.wiphy = cfg->wiphy;
+	vif->wdev.iftype = type;
+	vif->wdev.netdev = dev;
+	dev->ieee80211_ptr = &vif->wdev;
+	SET_NETDEV_DEV(dev, wiphy_dev(cfg->wiphy));
+	cfg->vif[bssidx] = vif;
+	return vif;
+}
+
+/* MAC do BSS n: o da primaria com o bit local e +n no ultimo byte */
+static void wl_cfg_bss_mac(struct wl_cfg *cfg, int n, u8 *mac)
+{
+	memcpy(mac, wl_cfg_hwaddr(cfg->wl), ETH_ALEN);
+	mac[0] |= 0x02;
+	mac[5] += n;
+}
+
+static void wl_cfg_vif_destructor(struct net_device *dev)
+{
+	kfree(ndev_to_vif(dev));
+}
+
+static struct wireless_dev *wl_cfg_add_vif(struct wiphy *wiphy,
+	const char *name, unsigned char name_assign_type,
+	enum nl80211_iftype type, struct vif_params *params)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_if *wlif;
+	struct wl_vif *vif;
+	struct net_device *dev;
+	bool was_up;
+	u8 mac[ETH_ALEN];
+	int idx, err;
+
+	if (type != NL80211_IFTYPE_AP)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	for (idx = 1; idx < WL_CFG_MAX_BSS; idx++)
+		if (!cfg->vif[idx])
+			break;
+	if (idx == WL_CFG_MAX_BSS)
+		return ERR_PTR(-ENOSPC);
+
+	if (params && is_valid_ether_addr(params->macaddr))
+		memcpy(mac, params->macaddr, ETH_ALEN);
+	else
+		wl_cfg_bss_mac(cfg, idx, mac);
+
+	/* bsscfg novo e cur_etheraddr dele so com o radio em down */
+	was_up = wl_cfg_any_ap_up(cfg);
+	cfg->mbss = true;
+	wl_cfg_radio_cfg(cfg);
+
+	wlif = wl_cfg_vif_create(cfg->wl, idx, name, mac);
+	if (IS_ERR_OR_NULL(wlif)) {
+		err = wlif ? PTR_ERR(wlif) : -EIO;
+		goto out_err;
+	}
+
+	vif = wl_cfg_vif_alloc(cfg, wlif, idx, type);
+	if (!vif) {
+		wl_cfg_vif_release(wlif);
+		err = -ENOMEM;
+		goto out_err;
+	}
+	dev = wl_cfg_ifdev(wlif);
+	dev->needs_free_netdev = true;
+	dev->priv_destructor = wl_cfg_vif_destructor;
+
+	err = cfg80211_register_netdevice(dev);
+	if (err) {
+		cfg->vif[idx] = NULL;
+		dev->ieee80211_ptr = NULL;
+		kfree(vif);
+		wl_cfg_vif_release(wlif);
+		goto out_err;
+	}
+	wl_cfg_netdev_registered(wlif, true);
+	if (was_up)
+		wl_cfg_reup(cfg);
+	return &vif->wdev;
+
+out_err:
+	if (was_up)
+		wl_cfg_reup(cfg);
+	return ERR_PTR(err);
+}
+
+static int wl_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
+	unsigned int link_id);
+
+static int wl_cfg_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
+{
+	struct wl_vif *vif = wdev_to_vif(wdev);
+	struct wl_cfg *cfg = vif->cfg;
+	struct net_device *dev = wdev->netdev;
+
+	/* a primaria e do driver: so muda de tipo/nome (como no brcmfmac) */
+	if (vif->bssidx == 0)
+		return -EOPNOTSUPP;
+
+	if (vif->ap_up)
+		wl_cfg_stop_ap(wiphy, dev, 0);
+	cfg->vif[vif->bssidx] = NULL;
+	wl_cfg_netdev_registered(vif->wlif, false);
+	wl_cfg_vif_release(vif->wlif);
+	/* libera netdev e vif (priv_destructor) */
+	cfg80211_unregister_netdevice(dev);
+	return 0;
+}
+
+static int wl_cfg_change_vif(struct wiphy *wiphy, struct net_device *dev,
+	enum nl80211_iftype type, struct vif_params *params)
+{
+	if (type != NL80211_IFTYPE_AP)
+		return -EOPNOTSUPP;
+	dev->ieee80211_ptr->iftype = type;
+	return 0;
+}
+
+/* ---------------- AP ---------------- */
+
+static int wl_cfg_security(struct wl_vif *vif, struct cfg80211_crypto_settings *c,
+	bool privacy)
+{
+	u32 wsec = 0, wpa_auth = WPA_AUTH_DISABLED;
+	int i;
+
+	for (i = 0; i < c->n_ciphers_pairwise; i++) {
+		switch (c->ciphers_pairwise[i]) {
+		case WLAN_CIPHER_SUITE_CCMP:
+			wsec |= AES_ENABLED;
+			break;
+		case WLAN_CIPHER_SUITE_TKIP:
+			wsec |= TKIP_ENABLED;
+			break;
+		case WLAN_CIPHER_SUITE_WEP40:
+		case WLAN_CIPHER_SUITE_WEP104:
+			wsec |= WEP_ENABLED;
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
+	if (c->cipher_group == WLAN_CIPHER_SUITE_TKIP)
+		wsec |= TKIP_ENABLED;
+	if (!wsec && privacy)
+		wsec = WEP_ENABLED;
+
+	for (i = 0; i < c->n_akm_suites; i++) {
+		bool wpa2 = c->wpa_versions & NL80211_WPA_VERSION_2;
+		bool wpa1 = c->wpa_versions & NL80211_WPA_VERSION_1;
+
+		switch (c->akm_suites[i]) {
+		case WLAN_AKM_SUITE_PSK:
+			if (wpa2)
+				wpa_auth |= WPA2_AUTH_PSK;
+			if (wpa1)
+				wpa_auth |= WPA_AUTH_PSK;
+			break;
+		case WLAN_AKM_SUITE_8021X:
+			if (wpa2)
+				wpa_auth |= WPA2_AUTH_UNSPECIFIED;
+			if (wpa1)
+				wpa_auth |= WPA_AUTH_UNSPECIFIED;
+			break;
+		default:
+			/* SAE, FT, SHA256...: ainda nao (ver docs/wpa3) */
+			return -EOPNOTSUPP;
+		}
+	}
+
+	wl_cfg_ioctl_int(vif->wlif, WLC_SET_WSEC, wsec);
+	wl_cfg_ioctl_int(vif->wlif, WLC_SET_WPA_AUTH, wpa_auth);
+	/* com WPA so passa 802.1X ate o hostapd autorizar a estacao */
+	wl_cfg_ioctl_int(vif->wlif, WLC_SET_EAP_RESTRICT,
+		wpa_auth != WPA_AUTH_DISABLED);
+	return 0;
+}
+
+static int wl_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
+	struct cfg80211_ap_settings *s)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_vif *vif = ndev_to_vif(dev);
+	struct wl_if *p = wl_cfg_primary(cfg->wl);
+	u32 cs = wl_cfg_chanspec(&s->chandef);
+	bool others = wl_cfg_any_ap_up(cfg);
+	int err;
+
+	if (!vif)
+		return -ENODEV;
+	if (s->ssid_len > IEEE80211_MAX_SSID_LEN)
+		return -EINVAL;
+
+	/* radio: primeira BSS no ar ou mudanca de canal */
+	if (!others || cs != cfg->chanspec || cfg->country_pending) {
+		wl_cfg_radio_cfg(cfg);
+		err = wl_cfg_iovar(p, "chanspec", &cs, sizeof(cs), true);
+		if (err) {
+			netdev_err(dev, "chanspec 0x%04x recusado (%d)\n", cs, err);
+			return err;
+		}
+		cfg->chanspec = cs;
+		if (s->beacon_interval)
+			wl_cfg_ioctl_int(p, WLC_SET_BCNPRD, s->beacon_interval);
+		if (s->dtim_period)
+			wl_cfg_ioctl_int(p, WLC_SET_DTIMPRD, s->dtim_period);
+		if (others)
+			wl_cfg_reup(cfg);
+		else
+			wl_cfg_ioctl_int(p, WLC_UP, 0);
+	}
+
+	err = wl_cfg_security(vif, &s->crypto, s->privacy);
+	if (err)
+		return err;
+	wl_cfg_ioctl_int(vif->wlif, WLC_SET_CLOSED,
+		s->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE);
+
+	memset(&vif->ssid, 0, sizeof(vif->ssid));
+	vif->ssid.len = s->ssid_len;
+	memcpy(vif->ssid.ssid, s->ssid, s->ssid_len);
+
+	if (vif->bssidx == 0) {
+		err = wl_cfg_ioctl(vif->wlif, WLC_SET_SSID, &vif->ssid,
+			sizeof(vif->ssid));
+	} else {
+		err = wl_cfg_bssiovar(cfg->wl, "ssid", vif->bssidx, &vif->ssid,
+			sizeof(vif->ssid), true);
+		if (!err)
+			err = wl_cfg_bss_updown(cfg, vif->bssidx, true);
+	}
+	if (err) {
+		netdev_err(dev, "BSS %d nao subiu (%d)\n", vif->bssidx, err);
+		return err;
+	}
+	vif->ap_up = true;
+	netif_carrier_on(dev);
+	return 0;
+}
+
+static int wl_cfg_change_beacon(struct wiphy *wiphy, struct net_device *dev,
+	struct cfg80211_ap_update *info)
+{
+	/* beacon/probe resp sao montados pelo nucleo */
+	return 0;
+}
+
+static int wl_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
+	unsigned int link_id)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_vif *vif = ndev_to_vif(dev);
+
+	if (!vif || !vif->ap_up)
+		return 0;
+	vif->ap_up = false;
+	netif_carrier_off(dev);
+	wl_cfg_bss_updown(cfg, vif->bssidx, false);
+	if (!wl_cfg_any_ap_up(cfg)) {
+		wl_cfg_ioctl_int(wl_cfg_primary(cfg->wl), WLC_DOWN, 0);
+		cfg->chanspec = 0;
+	}
+	return 0;
+}
+
+/* ---------------- chaves ---------------- */
+
+static int wl_cfg_add_key(struct wiphy *wiphy, struct net_device *dev,
+	int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
+	struct key_params *params)
+{
+	struct wl_vif *vif = ndev_to_vif(dev);
+	struct wl_cfg_wsec_key key = { 0 };
+
+	if (!vif || params->key_len > sizeof(key.data))
+		return -EINVAL;
+
+	key.index = key_idx;
+	key.len = params->key_len;
+	memcpy(key.data, params->key, params->key_len);
+
+	switch (params->cipher) {
+	case WLAN_CIPHER_SUITE_WEP40:
+		key.algo = CRYPTO_ALGO_WEP1;
+		break;
+	case WLAN_CIPHER_SUITE_WEP104:
+		key.algo = CRYPTO_ALGO_WEP128;
+		break;
+	case WLAN_CIPHER_SUITE_TKIP:
+		/* no AP a ordem dos MIC do hostapd ja e a do nucleo */
+		key.algo = CRYPTO_ALGO_TKIP;
+		break;
+	case WLAN_CIPHER_SUITE_CCMP:
+		key.algo = CRYPTO_ALGO_AES_CCM;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	if (pairwise && mac_addr) {
+		memcpy(key.ea, mac_addr, ETH_ALEN);
+	} else {
+		/* chave de grupo: a que o AP usa para transmitir */
+		key.flags = WL_PRIMARY_KEY;
+	}
+	return wl_cfg_ioctl(vif->wlif, WLC_SET_KEY, &key, sizeof(key));
+}
+
+static int wl_cfg_del_key(struct wiphy *wiphy, struct net_device *dev,
+	int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr)
+{
+	struct wl_vif *vif = ndev_to_vif(dev);
+	struct wl_cfg_wsec_key key = { 0 };
+
+	if (!vif)
+		return -EINVAL;
+	key.index = key_idx;
+	key.algo = CRYPTO_ALGO_OFF;
+	if (pairwise && mac_addr)
+		memcpy(key.ea, mac_addr, ETH_ALEN);
+	/* sem a estacao (ja saiu) o nucleo responde erro: tanto faz */
+	wl_cfg_ioctl(vif->wlif, WLC_SET_KEY, &key, sizeof(key));
+	return 0;
+}
+
+static int wl_cfg_set_default_key(struct wiphy *wiphy, struct net_device *dev,
+	int link_id, u8 key_idx, bool unicast, bool multicast)
+{
+	/* a de grupo ja entra como primaria no add_key */
+	return 0;
+}
+
+/* ---------------- estacoes ---------------- */
+
+static int wl_cfg_change_station(struct wiphy *wiphy, struct net_device *dev,
+	const u8 *mac, struct station_parameters *params)
+{
+	struct wl_vif *vif = ndev_to_vif(dev);
+	u8 ea[ETH_ALEN];
+
+	if (!vif)
+		return -EINVAL;
+	if (!(params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED)))
+		return 0;
+	memcpy(ea, mac, ETH_ALEN);
+	return wl_cfg_ioctl(vif->wlif,
+		(params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED)) ?
+		WLC_SCB_AUTHORIZE : WLC_SCB_DEAUTHORIZE, ea, ETH_ALEN);
+}
+
+static int wl_cfg_del_station(struct wiphy *wiphy, struct net_device *dev,
+	struct station_del_parameters *params)
+{
+	struct wl_vif *vif = ndev_to_vif(dev);
+	struct wl_cfg_scb_val scb = { 0 };
+
+	if (!vif || !vif->ap_up)
+		return 0;
+	if (params->mac)
+		memcpy(scb.ea, params->mac, ETH_ALEN);
+	else
+		eth_broadcast_addr(scb.ea);
+	scb.val = params->reason_code ? params->reason_code :
+		WLAN_REASON_DEAUTH_LEAVING;
+	wl_cfg_ioctl(vif->wlif, WLC_SCB_DEAUTHENTICATE_FOR_REASON, &scb,
+		sizeof(scb));
+	return 0;
+}
+
+/* sta_info_t versao 5 (wlioctl.h), alinhamento natural do ARM EABI */
+struct wl_sta_info {
+	u16	ver;
+	u16	len;
+	u16	cap;
+	u32	flags;
+	u32	idle;
+	u8	ea[6];
+	struct {
+		u32	count;
+		u8	rates[16];
+	} rateset;
+	u32	in;
+	u32	listen_interval_inms;
+	u32	tx_pkts;
+	u32	tx_failures;
+	u32	rx_ucast_pkts;
+	u32	rx_mcast_pkts;
+	u32	tx_rate;		/* kbit/s */
+	u32	rx_rate;
+	u32	rx_decrypt_succeeds;
+	u32	rx_decrypt_failures;
+	u32	tx_tot_pkts;
+	u32	rx_tot_pkts;
+	u32	tx_mcast_pkts;
+	u64	tx_tot_bytes;
+	u64	rx_tot_bytes;
+	u64	tx_ucast_bytes;
+	u64	tx_mcast_bytes;
+	u64	rx_ucast_bytes;
+	u64	rx_mcast_bytes;
+	s8	rssi[4];
+	s8	nf[4];
+};
+
+static int wl_cfg_get_station(struct wiphy *wiphy, struct net_device *dev,
+	const u8 *mac, struct station_info *sinfo)
+{
+	struct wl_vif *vif = ndev_to_vif(dev);
+	struct wl_sta_info *si;
+	u8 *buf;
+	int err, i, n = 0, sum = 0;
+
+	if (!vif)
+		return -EINVAL;
+	buf = kzalloc(512, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	memcpy(buf, mac, ETH_ALEN);
+	err = wl_cfg_iovar(vif->wlif, "sta_info", buf, 512, false);
+	if (err)
+		goto out;
+	si = (struct wl_sta_info *)buf;
+	if (!(si->flags & WL_STA_ASSOC)) {
+		err = -ENOENT;
+		goto out;
+	}
+
+	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME) |
+		BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
+		BIT_ULL(NL80211_STA_INFO_STA_FLAGS);
+	sinfo->inactive_time = si->idle * 1000;
+	sinfo->connected_time = si->in;
+	sinfo->sta_flags.mask = BIT(NL80211_STA_FLAG_AUTHORIZED) |
+		BIT(NL80211_STA_FLAG_AUTHENTICATED) |
+		BIT(NL80211_STA_FLAG_ASSOCIATED);
+	if (si->flags & WL_STA_AUTHO)
+		sinfo->sta_flags.set |= BIT(NL80211_STA_FLAG_AUTHORIZED);
+	if (si->flags & WL_STA_AUTHE)
+		sinfo->sta_flags.set |= BIT(NL80211_STA_FLAG_AUTHENTICATED);
+	sinfo->sta_flags.set |= BIT(NL80211_STA_FLAG_ASSOCIATED);
+
+	if (si->len >= offsetof(struct wl_sta_info, rx_rate) + 4) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
+			BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
+			BIT_ULL(NL80211_STA_INFO_TX_FAILED);
+		sinfo->tx_packets = si->tx_pkts;
+		sinfo->rx_packets = si->rx_ucast_pkts + si->rx_mcast_pkts;
+		sinfo->tx_failed = si->tx_failures;
+		if (si->tx_rate) {
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+			sinfo->txrate.legacy = si->tx_rate / 100;
+		}
+		if (si->rx_rate) {
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+			sinfo->rxrate.legacy = si->rx_rate / 100;
+		}
+	}
+	if (si->len >= sizeof(*si)) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
+			BIT_ULL(NL80211_STA_INFO_RX_BYTES64);
+		sinfo->tx_bytes = si->tx_tot_bytes;
+		sinfo->rx_bytes = si->rx_tot_bytes;
+		for (i = 0; i < 4; i++) {
+			if (si->rssi[i] < 0) {
+				sum += si->rssi[i];
+				n++;
+			}
+		}
+		if (n) {
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
+			sinfo->signal = sum / n;
+		}
+	}
+out:
+	kfree(buf);
+	return err;
+}
+
+static int wl_cfg_dump_station(struct wiphy *wiphy, struct net_device *dev,
+	int idx, u8 *mac, struct station_info *sinfo)
+{
+	struct wl_vif *vif = ndev_to_vif(dev);
+	u32 *ml;
+	int err;
+
+	if (!vif || !vif->ap_up)
+		return -ENOENT;
+	ml = kzalloc(4 + 128 * ETH_ALEN, GFP_KERNEL);
+	if (!ml)
+		return -ENOMEM;
+	ml[0] = 128;
+	err = wl_cfg_ioctl(vif->wlif, WLC_GET_ASSOCLIST, ml, 4 + 128 * ETH_ALEN);
+	if (!err && idx >= ml[0])
+		err = -ENOENT;
+	if (!err) {
+		memcpy(mac, (u8 *)(ml + 1) + idx * ETH_ALEN, ETH_ALEN);
+		err = wl_cfg_get_station(wiphy, dev, mac, sinfo);
+	}
+	kfree(ml);
+	return err;
+}
+
+/* ---------------- regulatorio ---------------- */
+
+static void wl_cfg_reg_notifier(struct wiphy *wiphy,
+	struct regulatory_request *req)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+
+	if (!req->alpha2[0] || req->alpha2[0] == '0' ||
+	    !memcmp(cfg->country, req->alpha2, 2))
+		return;
+	memcpy(cfg->country, req->alpha2, 2);
+	cfg->country[2] = 0;
+	/* o nucleo so troca de pais com o radio em down: vai no proximo start */
+	cfg->country_pending = true;
+	if (!wl_cfg_any_ap_up(cfg))
+		wl_cfg_apply_country(cfg);
+}
+
+static int wl_cfg_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
+	unsigned int link_id, struct cfg80211_chan_def *chandef)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_vif *vif = wdev_to_vif(wdev);
+
+	if (!vif->ap_up || !wdev->links[0].ap.chandef.chan)
+		return -ENODATA;
+	*chandef = wdev->links[0].ap.chandef;
+	return cfg->chanspec ? 0 : -ENODATA;
+}
+
+static const struct cfg80211_ops wl_cfg_ops = {
+	.add_virtual_intf	= wl_cfg_add_vif,
+	.del_virtual_intf	= wl_cfg_del_vif,
+	.change_virtual_intf	= wl_cfg_change_vif,
+	.start_ap		= wl_cfg_start_ap,
+	.change_beacon		= wl_cfg_change_beacon,
+	.stop_ap		= wl_cfg_stop_ap,
+	.add_key		= wl_cfg_add_key,
+	.del_key		= wl_cfg_del_key,
+	.set_default_key	= wl_cfg_set_default_key,
+	.change_station		= wl_cfg_change_station,
+	.del_station		= wl_cfg_del_station,
+	.get_station		= wl_cfg_get_station,
+	.dump_station		= wl_cfg_dump_station,
+	.get_channel		= wl_cfg_get_channel,
+};
+
+/* ---------------- eventos do nucleo (WL_LOCK, atomico) ---------------- */
+
+void wl_cfg_event(struct wl_cfg *cfg, struct wl_if *wlif,
+	const struct wl_cfg_event *ev)
+{
+	struct net_device *dev;
+	struct wl_vif *vif;
+	struct station_info *sinfo;
+
+	if (!cfg || !wlif)
+		return;
+	dev = wl_cfg_ifdev(wlif);
+	vif = dev ? ndev_to_vif(dev) : NULL;
+	if (!vif || !vif->ap_up)
+		return;
+
+	switch (ev->type) {
+	case WLC_E_ASSOC_IND:
+	case WLC_E_REASSOC_IND:
+		if (ev->status)
+			break;
+		sinfo = kzalloc(sizeof(*sinfo), GFP_ATOMIC);
+		if (!sinfo)
+			break;
+		/* o dado do evento e o corpo IE do (re)assoc request */
+		sinfo->assoc_req_ies = ev->data;
+		sinfo->assoc_req_ies_len = ev->data ? ev->datalen : 0;
+		cfg80211_new_sta(dev, ev->addr, sinfo, GFP_ATOMIC);
+		kfree(sinfo);
+		break;
+	case WLC_E_DEAUTH:
+	case WLC_E_DEAUTH_IND:
+	case WLC_E_DISASSOC:
+	case WLC_E_DISASSOC_IND:
+		cfg80211_del_sta(dev, ev->addr, GFP_ATOMIC);
+		break;
+	case WLC_E_MIC_ERROR:
+		cfg80211_michael_mic_failure(dev, ev->addr,
+			(ev->flags & 0x4) ? NL80211_KEYTYPE_GROUP :
+			NL80211_KEYTYPE_PAIRWISE, -1, NULL, GFP_ATOMIC);
+		break;
+	}
+}
+
+/* ---------------- attach / detach ---------------- */
+
+static void wl_cfg_event_mask(struct wl_cfg *cfg)
+{
+	static const u8 evs[] = { WLC_E_DEAUTH, WLC_E_DEAUTH_IND,
+		WLC_E_ASSOC_IND, WLC_E_REASSOC_IND, WLC_E_DISASSOC,
+		WLC_E_DISASSOC_IND, WLC_E_MIC_ERROR };
+	struct wl_if *p = wl_cfg_primary(cfg->wl);
+	u8 mask[WL_EVENTING_MASK_LEN] = { 0 };
+	int i;
+
+	wl_cfg_iovar(p, "event_msgs", mask, sizeof(mask), false);
+	for (i = 0; i < ARRAY_SIZE(evs); i++)
+		mask[evs[i] / 8] |= 1 << (evs[i] % 8);
+	wl_cfg_iovar(p, "event_msgs", mask, sizeof(mask), true);
+}
+
+int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
+{
+	struct wiphy *wiphy;
+	struct wl_cfg *cfg;
+	struct wl_if *p = wl_cfg_primary(wl);
+	struct net_device *dev = wl_cfg_ifdev(p);
+	int err;
+
+	wiphy = wiphy_new(&wl_cfg_ops, sizeof(*cfg));
+	if (!wiphy)
+		return -ENOMEM;
+	cfg = wiphy_priv(wiphy);
+	cfg->wiphy = wiphy;
+	cfg->wl = wl;
+
+	set_wiphy_dev(wiphy, wl_cfg_device(wl));
+	memcpy(wiphy->perm_addr, wl_cfg_hwaddr(wl), ETH_ALEN);
+	wiphy->interface_modes = BIT(NL80211_IFTYPE_AP);
+	wiphy->iface_combinations = wl_if_comb;
+	wiphy->n_iface_combinations = ARRAY_SIZE(wl_if_comb);
+	wiphy->cipher_suites = wl_cipher_suites;
+	wiphy->n_cipher_suites = ARRAY_SIZE(wl_cipher_suites);
+	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+	wiphy->flags |= WIPHY_FLAG_HAVE_AP_SME | WIPHY_FLAG_NETNS_OK |
+		WIPHY_FLAG_4ADDR_AP;
+	wiphy->ap_sme_capa = 1;
+	wiphy->max_ap_assoc_sta = 128;
+	wiphy->available_antennas_tx = 0x7;
+	wiphy->available_antennas_rx = 0x7;
+	wiphy->reg_notifier = wl_cfg_reg_notifier;
+
+	err = wl_cfg_bands(cfg);
+	if (err)
+		goto err_free;
+
+	wl_cfg_event_mask(cfg);
+
+	if (!wl_cfg_vif_alloc(cfg, p, 0, NL80211_IFTYPE_AP)) {
+		err = -ENOMEM;
+		goto err_bands;
+	}
+
+	err = wiphy_register(wiphy);
+	if (err)
+		goto err_vif;
+
+	*cfgp = cfg;
+	netdev_info(dev, "cfg80211: %s (%s%s)\n", wiphy_name(wiphy),
+		wiphy->bands[NL80211_BAND_2GHZ] ? "2.4 GHz" : "",
+		wiphy->bands[NL80211_BAND_5GHZ] ? "5 GHz" : "");
+	return 0;
+
+err_vif:
+	dev->ieee80211_ptr = NULL;
+	kfree(cfg->vif[0]);
+	cfg->vif[0] = NULL;
+err_bands:
+	kfree(cfg->band2g.channels);
+	kfree(cfg->band5g.channels);
+err_free:
+	wiphy_free(wiphy);
+	return err;
+}
+
+/* depois de desregistrar todas as netdevs */
+void wl_cfg_detach(struct wl_cfg *cfg)
+{
+	struct wiphy *wiphy;
+
+	if (!cfg)
+		return;
+	wiphy = cfg->wiphy;
+	wiphy_unregister(wiphy);
+	kfree(cfg->vif[0]);
+	kfree(cfg->band2g.channels);
+	kfree(cfg->band5g.channels);
+	wiphy_free(wiphy);
+}
