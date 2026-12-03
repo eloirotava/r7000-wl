@@ -260,6 +260,10 @@ void *wlh_skb_pull(struct wl_pkt *p, unsigned int n)
 	    (r[1] & 0x40) && wl_wpa3_rx_mgmt(r, p->len) > 0) {
 		/* corpo em claro apos o cabecalho: sobram 16 no fim */
 		wlp_shrink(p, 0, 16);
+		pr_info_ratelimited("wl pmf: pull %u rxh %td st1 0x%04x st2 0x%04x\n",
+			n, wlh_rxh ? r - wlh_rxh : -1,
+			wlh_rxh ? get_unaligned_le16(wlh_rxh + 4) : 0,
+			wlh_rxh ? get_unaligned_le16(wlh_rxh + 16) : 0);
 		if (wlh_rxh && r > wlh_rxh && r - wlh_rxh <= 64)
 			put_unaligned_le16(get_unaligned_le16(wlh_rxh + 4) &
 				~0x310, wlh_rxh + 4);
