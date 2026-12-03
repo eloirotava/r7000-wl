@@ -68,45 +68,6 @@ int wlh_wlc_iem_add_parse_fn_mft(void *iem, u16 fstbmp, u8 id,
 int wlh_bcmwpa_akm2WPAauth(u8 *akm, u32 *auth);
 int wlh_wlc_iem_add_build_fn_mft(void *iem, u16 fstbmp, u8 id,
 	wl_iem_calc_fn calc, wl_iem_build_fn build, void *ctx);
-/*
- * Parse do RSN IE do (Re)Assoc Request: o nucleo testa o tipo de AKM em
- * linha (so 1 e 2) antes do bcmwpa_akm2WPAauth.  Com SAE ele recebe uma
- * copia com AKM 8 -> 2; o hostapd ve o IE original (o ASSOC_IND leva o
- * corpo do frame).
- */
-static int wpa3_arq_rsn_parse(void *ctx, void *data)
-{
-	static const u8 sae[4] = { 0x00, 0x0f, 0xac, 0x08 };
-	u8 *ie = IEM_PDATA_IE(data), copy[2 + 255];
-	bool found = false;
-	int i, ret;
-
-	if (!ie || ie[1] < 2 + 4 + 2 + 4 + 2 + 4)
-		return orig_arq_rsn_parse(ctx, data);
-	memcpy(copy, ie, 2 + ie[1]);
-	for (i = 2; i + 4 <= 2 + ie[1]; i++)
-		if (!memcmp(copy + i, sae, 4)) {
-			copy[i + 3] = 0x02;
-			found = true;
-		}
-	if (!found)
-		return orig_arq_rsn_parse(ctx, data);
-	IEM_PDATA_IE(data) = copy;
-	ret = orig_arq_rsn_parse(ctx, data);
-	IEM_PDATA_IE(data) = ie;
-	return ret;
-}
-
-int wlh_wlc_iem_add_parse_fn_mft(void *iem, u16 fstbmp, u8 id,
-	wl_iem_parse_fn parse, void *ctx)
-{
-	if (id == WLAN_EID_RSN && fstbmp == FST_ASSOC_REASSOC_REQ) {
-		orig_arq_rsn_parse = parse;
-		parse = wpa3_arq_rsn_parse;
-	}
-	return wlc_iem_add_parse_fn_mft(iem, fstbmp, id, parse, ctx);
-}
-
 int wlh_wlc_ap_authresp(void *ap, void *bsscfg, void *hdr, void *body,
 	unsigned int body_len, unsigned long a6, unsigned long a7);
 void *wlh_wlc_sendauth(void *bsscfg, void *a1, void *a2, void *a3,
@@ -244,6 +205,45 @@ int wlh_wlc_iem_add_build_fn_mft(void *iem, u16 fstbmp, u8 id,
 		build = wpa3_rsn_build;
 	}
 	return wlc_iem_add_build_fn_mft(iem, fstbmp, id, calc, build, ctx);
+}
+
+/*
+ * Parse do RSN IE do (Re)Assoc Request: o nucleo testa o tipo de AKM em
+ * linha (so 1 e 2) antes do bcmwpa_akm2WPAauth.  Com SAE ele recebe uma
+ * copia com AKM 8 -> 2; o hostapd ve o IE original (o ASSOC_IND leva o
+ * corpo do frame).
+ */
+static int wpa3_arq_rsn_parse(void *ctx, void *data)
+{
+	static const u8 sae[4] = { 0x00, 0x0f, 0xac, 0x08 };
+	u8 *ie = IEM_PDATA_IE(data), copy[2 + 255];
+	bool found = false;
+	int i, ret;
+
+	if (!ie || ie[1] < 2 + 4 + 2 + 4 + 2 + 4)
+		return orig_arq_rsn_parse(ctx, data);
+	memcpy(copy, ie, 2 + ie[1]);
+	for (i = 2; i + 4 <= 2 + ie[1]; i++)
+		if (!memcmp(copy + i, sae, 4)) {
+			copy[i + 3] = 0x02;
+			found = true;
+		}
+	if (!found)
+		return orig_arq_rsn_parse(ctx, data);
+	IEM_PDATA_IE(data) = copy;
+	ret = orig_arq_rsn_parse(ctx, data);
+	IEM_PDATA_IE(data) = ie;
+	return ret;
+}
+
+int wlh_wlc_iem_add_parse_fn_mft(void *iem, u16 fstbmp, u8 id,
+	wl_iem_parse_fn parse, void *ctx)
+{
+	if (id == WLAN_EID_RSN && fstbmp == FST_ASSOC_REASSOC_REQ) {
+		orig_arq_rsn_parse = parse;
+		parse = wpa3_arq_rsn_parse;
+	}
+	return wlc_iem_add_parse_fn_mft(iem, fstbmp, id, parse, ctx);
 }
 
 int wlh_wlc_ap_authresp(void *ap, void *bsscfg, void *hdr, void *body,
