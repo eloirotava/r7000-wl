@@ -853,7 +853,27 @@ static int wl_cfg_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return cfg->chanspec ? 0 : -ENODATA;
 }
 
+/*
+ * Modo cliente ainda nao: connect/disconnect existem porque o hostapd so
+ * aceita o driver nl80211 se o phy anuncia auth (SoftMAC) ou connect
+ * (FullMAC).  Sem NL80211_IFTYPE_STATION nos interface_modes, nao sao
+ * chamados.
+ */
+static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
+	struct cfg80211_connect_params *sme)
+{
+	return -EOPNOTSUPP;
+}
+
+static int wl_cfg_disconnect(struct wiphy *wiphy, struct net_device *dev,
+	u16 reason_code)
+{
+	return -EOPNOTSUPP;
+}
+
 static const struct cfg80211_ops wl_cfg_ops = {
+	.connect		= wl_cfg_connect,
+	.disconnect		= wl_cfg_disconnect,
 	.add_virtual_intf	= wl_cfg_add_vif,
 	.del_virtual_intf	= wl_cfg_del_vif,
 	.change_virtual_intf	= wl_cfg_change_vif,
