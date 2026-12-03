@@ -7,7 +7,6 @@
  * ponteiros dentro dele e nada e copiado.  O nucleo so mexe nos ponteiros
  * e no len da imitacao; o sk_buff e acertado na volta (wlp_to_native).
  */
-#include <linux/unaligned.h>
 #include "wl_pkt.h"
 
 /*
@@ -242,31 +241,26 @@ void wlp_shrink(struct wl_pkt *p, unsigned int head, unsigned int tail)
 int wl_wpa3_rx_mgmt(u8 *f, unsigned int len);
 
 /*
- * O wlc_recv tira o d11rxhdr (pull grande) e o pad (pull de 2) antes de
- * olhar o 802.11.  O hardware tenta decifrar o Action protegido com a
- * chave de dados, falha (o nonce de gerencia e outro) e marca o
- * RxStatus1 (rxh+4); o wlc_recv descarta se (RxStatus1 & 0x310).  Depois
- * do MIC conferido em software esses bits sao limpos.
+ * O wlc_recv tira o d11rxhdr (e o pad) e, com o data ainda no PLCP (6
+ * bytes), ja le o Frame Control em data+6 e guarda: a decifracao tem de
+ * acontecer nesse pull, olhando o cabecalho 802.11 em r+6.  O pull
+ * seguinte (o do PLCP) ve o frame ja sem o bit Protected.
  */
-static u8 *wlh_rxh;
+static bool wlh_pmf_try(struct wl_pkt *p, u8 *h, unsigned int len)
+{
+	if (len < 24 + 8 + 1 + 8 + 4 || (h[0] & 0x0c) || !(h[1] & 0x40) ||
+	    wl_wpa3_rx_mgmt(h, len) <= 0)
+		return false;
+	/* corpo em claro apos o cabecalho: sobram 16 no fim */
+	wlp_shrink(p, 0, 16);
+	return true;
+}
 
 void *wlh_skb_pull(struct wl_pkt *p, unsigned int n)
 {
-	u8 *old = p->data, *r = wlp_pull(p, n);
+	u8 *r = wlp_pull(p, n);
 
-	if (n > 2)
-		wlh_rxh = old;
-	if (r && p->len >= 24 + 8 + 1 + 8 && (r[0] & 0x0c) == 0 &&
-	    (r[1] & 0x40) && wl_wpa3_rx_mgmt(r, p->len) > 0) {
-		/* corpo em claro apos o cabecalho: sobram 16 no fim */
-		wlp_shrink(p, 0, 16);
-		pr_info_ratelimited("wl pmf: pull %u rxh %td st1 0x%04x st2 0x%04x\n",
-			n, wlh_rxh ? r - wlh_rxh : -1,
-			wlh_rxh ? get_unaligned_le16(wlh_rxh + 4) : 0,
-			wlh_rxh ? get_unaligned_le16(wlh_rxh + 16) : 0);
-		if (wlh_rxh && r > wlh_rxh && r - wlh_rxh <= 64)
-			put_unaligned_le16(get_unaligned_le16(wlh_rxh + 4) &
-				~0x310, wlh_rxh + 4);
-	}
+	if (r && n != 6 && p->len > 6)
+		wlh_pmf_try(p, r + 6, p->len - 6);
 	return r;
 }
