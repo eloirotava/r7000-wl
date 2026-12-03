@@ -942,6 +942,13 @@ static int wl_cfg_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return cfg->chanspec ? 0 : -ENODATA;
 }
 
+/* IGTK (PMF): aceita como padrao; o nucleo nao assina com BIP */
+static int wl_cfg_set_default_mgmt_key(struct wiphy *wiphy,
+	struct net_device *dev, int link_id, u8 key_idx)
+{
+	return 0;
+}
+
 /* ---------------- parametros do phy ---------------- */
 
 static int wl_cfg_set_wiphy_params(struct wiphy *wiphy, int radio_idx,
@@ -1069,6 +1076,7 @@ static const struct cfg80211_ops wl_cfg_ops = {
 	.add_key		= wl_cfg_add_key,
 	.del_key		= wl_cfg_del_key,
 	.set_default_key	= wl_cfg_set_default_key,
+	.set_default_mgmt_key	= wl_cfg_set_default_mgmt_key,
 	.change_station		= wl_cfg_change_station,
 	.del_station		= wl_cfg_del_station,
 	.get_station		= wl_cfg_get_station,
