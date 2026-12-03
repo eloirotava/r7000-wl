@@ -621,3 +621,19 @@ static const struct kernel_param_ops wl_pmf_stats_ops = {
 	.get = wl_pmf_stats_get,
 };
 module_param_cb(pmf_stats, &wl_pmf_stats_ops, NULL, 0444);
+
+/* diagnostico: o que o wlc_recv entrega ao despacho do Block Ack */
+extern void wlc_frameaction_ampdu(void *wlc, void *scb, void *hdr, u8 *body,
+	int body_len);
+void wlh_wlc_frameaction_ampdu(void *wlc, void *scb, void *hdr, u8 *body,
+	int body_len);
+
+void wlh_wlc_frameaction_ampdu(void *wlc, void *scb, void *hdr, u8 *body,
+	int body_len)
+{
+	if (wpa3_debug)
+		pr_info("wl pmf: ampdu scb %p body +%td len %d %*ph\n",
+			scb, body - (u8 *)hdr, body_len,
+			min(body_len, 12), body);
+	wlc_frameaction_ampdu(wlc, scb, hdr, body, body_len);
+}
