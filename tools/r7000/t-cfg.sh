@@ -37,7 +37,7 @@ load)
 	$IW dev
 	;;
 ap)
-	ch=${2:-6}
+	ch=${2:-11}
 	p=$(phy_of_band 2)
 	dev=$(ls /sys/class/ieee80211/$p/device/net/ | head -1)
 	echo "phy=$p dev=$dev"
@@ -60,7 +60,7 @@ rsn_pairwise=CCMP
 wpa_passphrase=wlcfgteste123
 ctrl_interface=/var/run/hostapd
 EOF
-	start-stop-daemon -S -b -n hostapd-cfg -x $HOSTAPD -- -dd -f /tmp/hapd-cfg.log /tmp/hapd-cfg.conf
+	(setsid $HOSTAPD -t -dd /tmp/hapd-cfg.conf > /tmp/hapd-cfg.log 2>&1 &)
 	sleep 6
 	tail -25 /tmp/hapd-cfg.log
 	$IW dev
