@@ -612,7 +612,7 @@ int wlh_wlc_sendmgmt(void *wlc, void *p, void *qi, void *scb)
 
 static int wl_pmf_stats_get(char *buf, const struct kernel_param *kp)
 {
-	return sysfs_emit(buf, "rx_ok %lu rx_falha %lu tx %lu\n",
+	return scnprintf(buf, PAGE_SIZE, "rx_ok %lu rx_falha %lu tx %lu\n",
 		wl_pmf_rx_ok, wl_pmf_rx_bad, wl_pmf_tx);
 }
 
