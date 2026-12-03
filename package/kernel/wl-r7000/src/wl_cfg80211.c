@@ -991,7 +991,6 @@ err_bands:
 	kfree(cfg->band5g.channels);
 	kfree(cfg->band2g.bitrates);
 	kfree(cfg->band5g.bitrates);
-err_free:
 	wiphy_free(wiphy);
 	return err;
 }
