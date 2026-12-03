@@ -214,3 +214,41 @@ void *wlp_pull(struct wl_pkt *p, unsigned int n)
 	p->len -= n;
 	return p->data;
 }
+
+/* acesso minimo para o PMF (wl_wpa3.c nao conhece a struct wl_pkt) */
+u8 *wlp_data_of(struct wl_pkt *p)
+{
+	return p->data;
+}
+
+unsigned int wlp_len_of(struct wl_pkt *p)
+{
+	return p->len;
+}
+
+/* tira 'head' bytes do inicio e 'tail' do fim */
+void wlp_shrink(struct wl_pkt *p, unsigned int head, unsigned int tail)
+{
+	p->data += head;
+	p->len -= head + tail;
+}
+
+/*
+ * skb_pull do wlc.o (prep-core.sh): depois do pull que expoe o cabecalho
+ * 802.11 de um Action protegido (PMF), o corpo e decifrado aqui e o frame
+ * segue em claro para o wlc_recv, que nao conhece MFP.
+ */
+int wl_wpa3_rx_mgmt(u8 *f, unsigned int len);
+
+void *wlh_skb_pull(struct wl_pkt *p, unsigned int n)
+{
+	u8 *r = wlp_pull(p, n);
+
+	if (r && p->len >= 24 + 8 + 1 + 8 && (r[0] & 0x0c) == 0 &&
+	    (r[1] & 0x40) && wl_wpa3_rx_mgmt(r, p->len) > 0) {
+		/* cabecalho andou 8 para frente; sai o MIC do fim */
+		wlp_shrink(p, 8, 8);
+		r = p->data;
+	}
+	return r;
+}

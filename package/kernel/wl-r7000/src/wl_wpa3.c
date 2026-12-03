@@ -115,6 +115,7 @@ static DEFINE_SPINLOCK(wpa3_lock);	/* so para a tabela */
 static bool wpa3_mute_auth;		/* dentro do Auth Open sintetico */
 
 static bool wpa3_debug;
+static void *wl_pmf_protect(void *wlc, void *osh, void *p);
 module_param(wpa3_debug, bool, 0644);
 MODULE_PARM_DESC(wpa3_debug, "loga os frames de Auth SAE e o tx de gerencia");
 
@@ -349,7 +350,7 @@ int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len)
 		qi = WLCIF_QI(wlcif);
 	if (!qi)
 		return -ENODEV;	/* p fica com o nucleo: nao acontece na pratica */
-	wlc_sendmgmt(wlc, p, qi, NULL);
+	wlc_sendmgmt(wlc, wl_pmf_protect(wlc, ((void **)wlc)[1], p), qi, NULL);
 
 	if (ieee80211_is_auth(m->frame_control) && len >= 24 + 6 &&
 	    le16_to_cpu(m->u.auth.auth_alg) == WLAN_AUTH_SAE_ALG &&
@@ -358,3 +359,264 @@ int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len)
 		wpa3_sae_done(bsscfg, m->da);
 	return 0;
 }
+
+/*
+ * ---------------- PMF (802.11w) para frames unicast ----------------
+ * O nucleo 7.14 nao tem MFP.  Com WPA3 o cliente cifra os Action
+ * "robustos" (ADDBA/DELBA inclusive) e o deauth/disassoc: sem decifrar,
+ * o wlc_recv le o cabecalho CCMP como categoria e o Block Ack nunca e
+ * negociado (sem A-MPDU, ~20 Mbit/s).  Aqui o CCMP de gerencia e feito
+ * em software com o AES do bcmcrypto do proprio nucleo:
+ *   rx: wlh_skb_pull (wl_pkt.c, so no wlc.o) -> wl_wpa3_rx_mgmt
+ *   tx: wlh_wlc_sendmgmt (objetos de AMPDU) e mgmt_tx -> wl_pmf_protect
+ * A PTK vem do add_key; o PN de gerencia e proprio (o receptor tem
+ * contador de replay separado para gerencia).  BIP (grupo) ainda nao.
+ */
+
+struct wl_pkt;
+extern u8 *wlp_data_of(struct wl_pkt *p);
+extern unsigned int wlp_len_of(struct wl_pkt *p);
+extern int rijndaelKeySetupEnc(u32 rk[], const u8 key[], int bits);
+extern int aes_ccm_encrypt(unsigned int *rk, const size_t key_len,
+	const u8 *nonce, const size_t aad_len, const u8 *aad,
+	const size_t data_len, const u8 *ptxt, u8 *ctxt, u8 *mac);
+extern int aes_ccm_decrypt(unsigned int *rk, const size_t key_len,
+	const u8 *nonce, const size_t aad_len, const u8 *aad,
+	const size_t data_len, const u8 *ctxt, u8 *ptxt);
+extern void osl_pktfree(void *osh, void *p, bool send);
+
+#define PMF_MAX		32
+#define PMF_BODY_MAX	512
+
+struct wl_pmf_sta {
+	bool	used;
+	bool	mfp;		/* hostapd: NL80211_STA_FLAG_MFP */
+	bool	key;
+	u8	ea[ETH_ALEN];
+	u32	rk[4 * (14 + 1)];
+	u64	tx_pn;
+	u64	rx_pn;
+};
+
+static struct wl_pmf_sta wl_pmf[PMF_MAX];
+static DEFINE_SPINLOCK(wl_pmf_lock);
+static unsigned long wl_pmf_rx_ok, wl_pmf_rx_bad, wl_pmf_tx;
+
+static struct wl_pmf_sta *wl_pmf_find(const u8 *ea, bool create)
+{
+	struct wl_pmf_sta *free = NULL;
+	int i;
+
+	for (i = 0; i < PMF_MAX; i++) {
+		if (wl_pmf[i].used && ether_addr_equal(wl_pmf[i].ea, ea))
+			return &wl_pmf[i];
+		if (!wl_pmf[i].used && !free)
+			free = &wl_pmf[i];
+	}
+	if (!create || !free)
+		return NULL;
+	memset(free, 0, sizeof(*free));
+	free->used = true;
+	memcpy(free->ea, ea, ETH_ALEN);
+	return free;
+}
+
+void wl_wpa3_set_ptk(const u8 *ea, const u8 *tk, size_t len)
+{
+	struct wl_pmf_sta *s;
+	unsigned long fl;
+
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	s = wl_pmf_find(ea, true);
+	if (s) {
+		s->key = len == 16;
+		if (s->key)
+			rijndaelKeySetupEnc(s->rk, tk, 128);
+		s->tx_pn = 0;
+		s->rx_pn = 0;
+	}
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+}
+
+void wl_wpa3_set_mfp(const u8 *ea, bool mfp)
+{
+	struct wl_pmf_sta *s;
+	unsigned long fl;
+
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	s = wl_pmf_find(ea, mfp);
+	if (s)
+		s->mfp = mfp;
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+}
+
+void wl_wpa3_del_sta(const u8 *ea)
+{
+	struct wl_pmf_sta *s;
+	unsigned long fl;
+
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	s = wl_pmf_find(ea, false);
+	if (s)
+		memset(s, 0, sizeof(*s));
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+}
+
+/* nonce e AAD do CCMP de gerencia (802.11-2016 12.5.3.3.3/4) */
+static void wl_pmf_params(const u8 *h, u64 pn, u8 *nonce, u8 *aad)
+{
+	int i;
+
+	nonce[0] = 0x10;			/* gerencia, prioridade 0 */
+	memcpy(nonce + 1, h + 10, ETH_ALEN);	/* A2 */
+	for (i = 0; i < 6; i++)
+		nonce[7 + i] = pn >> (8 * (5 - i));
+	aad[0] = h[0];				/* gerencia: subtipo fica */
+	aad[1] = (h[1] & ~(0x08 | 0x10 | 0x20)) | 0x40;
+	memcpy(aad + 2, h + 4, 18);		/* A1 A2 A3 */
+	aad[20] = h[22] & 0x0f;			/* so o fragmento */
+	aad[21] = 0;
+}
+
+/* deauth, disassoc e Action (com ou sem ack) */
+static bool wl_pmf_subtype(u8 fc0)
+{
+	u8 st = fc0 & 0xf0;
+
+	return (fc0 & 0x0c) == 0 &&
+		(st == 0xa0 || st == 0xc0 || st == 0xd0 || st == 0xe0);
+}
+
+/* categorias de Action que nao sao "robustas" (vao em claro) */
+static bool wl_pmf_robust_cat(u8 cat)
+{
+	switch (cat & 0x7f) {
+	case 4: case 7: case 11: case 15: case 20: case 21: case 22: case 127:
+		return false;
+	}
+	return true;
+}
+
+/*
+ * f: cabecalho(24) | CCMP(8) | cifrado | MIC(8).  Sucesso: devolve 1 e
+ * deixa em f+8 o cabecalho sem o bit Protected seguido do corpo em claro.
+ */
+int wl_wpa3_rx_mgmt(u8 *f, unsigned int len);
+
+int wl_wpa3_rx_mgmt(u8 *f, unsigned int len)
+{
+	u8 nonce[13], aad[22], pt[PMF_BODY_MAX + 8];
+	struct wl_pmf_sta *s;
+	unsigned int dl = len - 32;
+	unsigned long fl;
+	u64 pn;
+	int ret = 0;
+
+	if (!wl_pmf_subtype(f[0]) || is_multicast_ether_addr(f + 4) ||
+	    dl < 8 || dl > PMF_BODY_MAX + 8 || !(f[27] & 0x20))
+		return 0;
+	pn = (u64)f[24] | (u64)f[25] << 8 | (u64)f[28] << 16 |
+		(u64)f[29] << 24 | (u64)f[30] << 32 | (u64)f[31] << 40;
+
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	s = wl_pmf_find(f + 10, false);
+	if (!s || !s->key)
+		goto out;
+	wl_pmf_params(f, pn, nonce, aad);
+	if (aes_ccm_decrypt(s->rk, 16, nonce, sizeof(aad), aad, dl, f + 32,
+	    pt) || pn <= s->rx_pn) {
+		wl_pmf_rx_bad++;
+		ret = -1;
+		goto out;
+	}
+	s->rx_pn = pn;
+	s->mfp = true;
+	wl_pmf_rx_ok++;
+	memcpy(f + 32, pt, dl - 8);
+	memmove(f + 8, f, 24);
+	f[8 + 1] &= ~0x40;
+	ret = 1;
+out:
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+	if (wpa3_debug && ret)
+		pr_info("wl pmf: rx st 0x%02x cat %u len %u %s\n",
+			ret > 0 ? f[8] : f[0], ret > 0 ? f[32] : 255, dl,
+			ret > 0 ? "ok" : "falhou");
+	return ret;
+}
+
+/*
+ * Se o destino usa PMF e o frame deve ser protegido, devolve um pacote
+ * novo (cifrado) no lugar de p, que e liberado.  Senao devolve p.
+ */
+static void *wl_pmf_protect(void *wlc, void *osh, void *p)
+{
+	u8 nonce[13], aad[22], *h = wlp_data_of(p), *body;
+	unsigned int len = wlp_len_of(p), bl;
+	struct wl_pmf_sta *s;
+	unsigned long fl;
+	void *np;
+	u64 pn;
+
+	if (len < 24 || !wl_pmf_subtype(h[0]) || (h[1] & 0x40) ||
+	    is_multicast_ether_addr(h + 4))
+		return p;
+	bl = len - 24;
+	if (bl > PMF_BODY_MAX ||
+	    ((h[0] & 0xf0) >= 0xd0 && (!bl || !wl_pmf_robust_cat(h[24]))))
+		return p;
+
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	s = wl_pmf_find(h + 4, false);
+	if (!s || !s->mfp || !s->key) {
+		spin_unlock_irqrestore(&wl_pmf_lock, fl);
+		return p;
+	}
+	pn = ++s->tx_pn;
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+
+	np = wlc_frame_get_mgmt(wlc, get_unaligned_le16(h) | 0x4000, h + 4,
+		h + 10, h + 16, bl + 16, &body);
+	if (!np)
+		return p;
+	body[0] = pn;
+	body[1] = pn >> 8;
+	body[2] = 0;
+	body[3] = 0x20;				/* ExtIV, keyid 0 */
+	body[4] = pn >> 16;
+	body[5] = pn >> 24;
+	body[6] = pn >> 32;
+	body[7] = pn >> 40;
+	wl_pmf_params(wlp_data_of(np), pn, nonce, aad);
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	aes_ccm_encrypt(s->rk, 16, nonce, sizeof(aad), aad, bl, h + 24,
+		body + 8, body + 8 + bl);
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+	wl_pmf_tx++;
+	if (wpa3_debug)
+		pr_info("wl pmf: tx %pM st 0x%02x cat %u\n", h + 4, h[0],
+			bl ? h[24] : 255);
+	osl_pktfree(osh, p, false);
+	return np;
+}
+
+/* gancho de wlc_sendmgmt (wlc_ampdu_cmn.o, wlc_ampdu_rx.o) */
+int wlh_wlc_sendmgmt(void *wlc, void *p, void *qi, void *scb);
+
+int wlh_wlc_sendmgmt(void *wlc, void *p, void *qi, void *scb)
+{
+	/* wlc_info +4: osh (ver wlc_send_action_err) */
+	return wlc_sendmgmt(wlc, wl_pmf_protect(wlc, ((void **)wlc)[1], p),
+		qi, scb);
+}
+
+static int wl_pmf_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "rx_ok %lu rx_falha %lu tx %lu\n",
+		wl_pmf_rx_ok, wl_pmf_rx_bad, wl_pmf_tx);
+}
+
+static const struct kernel_param_ops wl_pmf_stats_ops = {
+	.get = wl_pmf_stats_get,
+};
+module_param_cb(pmf_stats, &wl_pmf_stats_ops, NULL, 0444);

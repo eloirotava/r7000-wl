@@ -767,6 +767,11 @@ static int wl_cfg_add_key(struct wiphy *wiphy, struct net_device *dev,
 
 	if (pairwise && mac_addr) {
 		memcpy(key.ea, mac_addr, ETH_ALEN);
+		/* PMF em software: a PTK tambem cifra a gerencia (wl_wpa3.c) */
+		if (vif->wdev.iftype == NL80211_IFTYPE_AP)
+			wl_wpa3_set_ptk(mac_addr, params->key,
+				params->cipher == WLAN_CIPHER_SUITE_CCMP ?
+				params->key_len : 0);
 		/* cliente: o nucleo quer os MIC do TKIP na ordem tx/rx dele */
 		if (vif->wdev.iftype == NL80211_IFTYPE_STATION &&
 		    params->cipher == WLAN_CIPHER_SUITE_TKIP && key.len == 32) {
@@ -820,6 +825,9 @@ static int wl_cfg_change_station(struct wiphy *wiphy, struct net_device *dev,
 
 	if (!vif)
 		return -EINVAL;
+	if (params->sta_flags_mask & BIT(NL80211_STA_FLAG_MFP))
+		wl_wpa3_set_mfp(mac, params->sta_flags_set &
+			BIT(NL80211_STA_FLAG_MFP));
 	if (!(params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED)))
 		return 0;
 	memcpy(ea, mac, ETH_ALEN);
@@ -1482,6 +1490,7 @@ void wl_cfg_event(struct wl_cfg *cfg, struct wl_if *wlif,
 	case WLC_E_DISASSOC:
 	case WLC_E_DISASSOC_IND:
 		cfg80211_del_sta(dev, ev->addr, GFP_ATOMIC);
+		wl_wpa3_del_sta(ev->addr);
 		break;
 	case WLC_E_MIC_ERROR:
 		cfg80211_michael_mic_failure(dev, ev->addr,

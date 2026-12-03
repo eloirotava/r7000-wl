@@ -29,7 +29,9 @@ tmp=$(mktemp -d)
 # intocado.
 hooks="wlc.o:wlc_ap_authresp wlc_ap.o:wlc_sendauth
 wlc_akm_ie.o:bcmwpa_akm2WPAauth wlc_akm_ie.o:wlc_iem_add_build_fn_mft
-wlc_akm_ie.o:wlc_iem_add_parse_fn_mft"
+wlc_akm_ie.o:wlc_iem_add_parse_fn_mft
+wlc.o:skb_pull wlc_ampdu_cmn.o:wlc_sendmgmt wlc_ampdu_rx.o:wlc_sendmgmt
+wlc_ap.o:wlc_sendmgmt"
 hobjs=""
 for o in $objs; do
 	b=$(basename "$o")

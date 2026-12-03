@@ -174,6 +174,9 @@ void *wl_cfg_bsscfg(struct wl_if *wlif);
 /* RSN IE (+ RSNXE) do hostapd no beacon/probe resp (len 0 = do nucleo) */
 void wl_wpa3_set_rsn(void *bsscfg, const u8 *ies, size_t len);
 void wl_wpa3_forget(void *bsscfg);
+void wl_wpa3_set_ptk(const u8 *ea, const u8 *tk, size_t len);
+void wl_wpa3_set_mfp(const u8 *ea, bool mfp);
+void wl_wpa3_del_sta(const u8 *ea);
 /* frame 802.11 completo -> ar; com a trava do nucleo */
 int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len);
 /* frame de gerencia recebido para o hostapd (wl_cfg80211.c; atomico) */
