@@ -20,6 +20,9 @@ struct wl_cfg;
 #define WLC_UP				2
 #define WLC_SCAN			50
 #define WLC_SCAN_RESULTS		51
+#define WLC_DISASSOC			52
+#define WLC_SET_AUTH			22
+#define WLC_GET_BSS_INFO		136
 #define WLC_DOWN			3
 #define WLC_SET_INFRA			20
 #define WLC_SET_SSID			26
@@ -78,6 +81,8 @@ struct wl_cfg;
 #define WLC_E_DISASSOC_IND		12
 #define WLC_E_MIC_ERROR			17
 #define WLC_E_SCAN_COMPLETE		26
+#define WLC_E_SET_SSID			0
+#define WLC_E_LINK			16
 #define WL_EVENTING_MASK_LEN		16
 
 /* wl_wsec_key_t (wlioctl.h), 164 bytes no ARM32 */

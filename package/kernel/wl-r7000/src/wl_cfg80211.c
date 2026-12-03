@@ -50,6 +50,11 @@ struct wl_cfg {
 	u64			cookie;
 	struct cfg80211_scan_request *scan_req;
 	struct delayed_work	scan_work;
+	/* modo cliente (so o BSS primario, sem APs) */
+	bool			sta;
+	bool			sta_connected;
+	u8			sta_bssid[ETH_ALEN];
+	struct work_struct	sta_work;
 };
 
 /* radios registrados, para achar o vif pelo bsscfg nos ganchos do nucleo */
@@ -123,6 +128,10 @@ static const struct ieee80211_iface_limit wl_if_limits[] = {
 	{ .max = WL_CFG_MAX_BSS, .types = BIT(NL80211_IFTYPE_AP) },
 };
 
+static const struct ieee80211_iface_limit wl_if_limits_sta[] = {
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) },
+};
+
 static const struct ieee80211_iface_combination wl_if_comb[] = {
 	{
 		.limits = wl_if_limits,
@@ -130,6 +139,12 @@ static const struct ieee80211_iface_combination wl_if_comb[] = {
 		.max_interfaces = WL_CFG_MAX_BSS,
 		.num_different_channels = 1,
 		.beacon_int_infra_match = true,
+	},
+	{	/* cliente: sozinho no radio (sem apsta por enquanto) */
+		.limits = wl_if_limits_sta,
+		.n_limits = ARRAY_SIZE(wl_if_limits_sta),
+		.max_interfaces = 1,
+		.num_different_channels = 1,
 	},
 };
 
@@ -306,7 +321,7 @@ static int wl_cfg_radio_cfg(struct wl_cfg *cfg)
 	struct wl_if *p = wl_cfg_primary(cfg->wl);
 
 	wl_cfg_ioctl_int(p, WLC_DOWN, 0);
-	wl_cfg_ioctl_int(p, WLC_SET_AP, 1);
+	wl_cfg_ioctl_int(p, WLC_SET_AP, !cfg->sta);
 	wl_cfg_ioctl_int(p, WLC_SET_INFRA, 1);
 	wl_cfg_iovar_int(p, "pktc", 0);
 	wl_cfg_iovar_int(p, "mbss", cfg->mbss);
@@ -472,8 +487,24 @@ static int wl_cfg_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
 static int wl_cfg_change_vif(struct wiphy *wiphy, struct net_device *dev,
 	enum nl80211_iftype type, struct vif_params *params)
 {
-	if (type != NL80211_IFTYPE_AP)
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_vif *vif = ndev_to_vif(dev);
+	int i;
+
+	if (!vif || (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION))
 		return -EOPNOTSUPP;
+	if (type == NL80211_IFTYPE_STATION) {
+		/* cliente so no primario e sem nenhum outro BSS */
+		if (vif->bssidx != 0)
+			return -EOPNOTSUPP;
+		for (i = 1; i < WL_CFG_MAX_BSS; i++)
+			if (cfg->vif[i])
+				return -EBUSY;
+		if (wl_cfg_any_ap_up(cfg))
+			return -EBUSY;
+	}
+	cfg->sta = type == NL80211_IFTYPE_STATION;
+	cfg->radio_cfg = false;
 	dev->ieee80211_ptr->iftype = type;
 	return 0;
 }
@@ -738,6 +769,18 @@ static int wl_cfg_add_key(struct wiphy *wiphy, struct net_device *dev,
 
 	if (pairwise && mac_addr) {
 		memcpy(key.ea, mac_addr, ETH_ALEN);
+		/* cliente: o nucleo quer os MIC do TKIP na ordem tx/rx dele */
+		if (vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+		    params->cipher == WLAN_CIPHER_SUITE_TKIP && key.len == 32) {
+			u8 t[8];
+
+			memcpy(t, key.data + 16, 8);
+			memcpy(key.data + 16, key.data + 24, 8);
+			memcpy(key.data + 24, t, 8);
+		}
+	} else if (vif->wdev.iftype == NL80211_IFTYPE_STATION) {
+		/* cliente: grupo so de recepcao */
+		key.flags = 0;
 	} else {
 		/* chave de grupo: a que o AP usa para transmitir */
 		key.flags = WL_PRIMARY_KEY;
@@ -1065,7 +1108,7 @@ static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 			wl_cfg_chan_to_cs(req->channels[i]);
 
 	/* antes do start_ap o radio esta em down: sobe em modo AP */
-	if (!wl_cfg_any_ap_up(cfg)) {
+	if (!wl_cfg_any_ap_up(cfg) && !cfg->sta_connected) {
 		wl_cfg_radio_cfg(cfg);
 		wl_cfg_ioctl_int(p, WLC_UP, 0);
 	}
@@ -1080,7 +1123,8 @@ static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 	return 0;
 }
 
-static void wl_cfg_scan_inform(struct wl_cfg *cfg, const u8 *bi, u32 room)
+static struct cfg80211_bss *wl_cfg_scan_inform(struct wl_cfg *cfg,
+	const u8 *bi, u32 room)
 {
 	u32 len = get_unaligned_le32(bi + BI_LENGTH), ie_off, ie_len, freq;
 	u16 cs = get_unaligned_le16(bi + BI_CHANSPEC);
@@ -1089,7 +1133,7 @@ static void wl_cfg_scan_inform(struct wl_cfg *cfg, const u8 *bi, u32 room)
 	enum nl80211_band band;
 
 	if (len < 128 || len > room)
-		return;
+		return NULL;
 	ie_off = get_unaligned_le16(bi + BI_IE_OFFSET);
 	ie_len = get_unaligned_le32(bi + BI_IE_LENGTH);
 	if (ie_off + ie_len > len)
@@ -1111,12 +1155,12 @@ static void wl_cfg_scan_inform(struct wl_cfg *cfg, const u8 *bi, u32 room)
 	}
 	chan = ieee80211_get_channel(cfg->wiphy, freq);
 	if (!chan)
-		return;
+		return NULL;
 	bss = cfg80211_inform_bss(cfg->wiphy, chan, CFG80211_BSS_FTYPE_UNKNOWN,
 		bi + BI_BSSID, 0, get_unaligned_le16(bi + BI_CAP),
 		get_unaligned_le16(bi + BI_BCNPRD), ie_len ? bi + ie_off : NULL,
 		ie_len, (s16)get_unaligned_le16(bi + BI_RSSI) * 100, GFP_KERNEL);
-	cfg80211_put_bss(cfg->wiphy, bss);
+	return bss;
 }
 
 static void wl_cfg_scan_work(struct work_struct *work)
@@ -1138,7 +1182,9 @@ static void wl_cfg_scan_work(struct work_struct *work)
 			count = get_unaligned_le32(buf + 8);
 			off = WL_SCAN_RES_FIXED;
 			for (i = 0; i < count && off + 128 <= used; i++) {
-				wl_cfg_scan_inform(cfg, buf + off, used - off);
+				cfg80211_put_bss(cfg->wiphy,
+					wl_cfg_scan_inform(cfg, buf + off,
+					used - off));
 				off += get_unaligned_le32(buf + off + BI_LENGTH);
 			}
 		} else {
@@ -1212,21 +1258,154 @@ void wl_cfg_rx_mgmt(void *bsscfg, const u8 *buf, size_t len)
 }
 
 /*
- * Modo cliente ainda nao: connect/disconnect existem porque o hostapd so
- * aceita o driver nl80211 se o phy anuncia auth (SoftMAC) ou connect
- * (FullMAC).  Sem NL80211_IFTYPE_STATION nos interface_modes, nao sao
- * chamados.
+ * ---------------- modo cliente ----------------
+ * O nucleo associa (MLME); o wpa_supplicant faz o 4-way pelos EAPOL da
+ * netdev (sup_wpa 0) e devolve as chaves por add_key, como no AP.
  */
+
+/* wl_join_params_t: ssid(36) + assoc_params {bssid, bssid_cnt, n, lista} */
+#define WL_JOIN_LEN	(36 + 12 + 2)
+
 static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 	struct cfg80211_connect_params *sme)
 {
-	return -EOPNOTSUPP;
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_vif *vif = ndev_to_vif(dev);
+	struct wl_if *p = wl_cfg_primary(cfg->wl);
+	u32 wsec = 0, wpa_auth = WPA_AUTH_DISABLED, akm;
+	u8 jp[52] = { 0 };
+	int i;
+
+	if (!vif || !cfg->sta || sme->ssid_len > IEEE80211_MAX_SSID_LEN)
+		return -EOPNOTSUPP;
+
+	for (i = 0; i < sme->crypto.n_ciphers_pairwise; i++) {
+		switch (sme->crypto.ciphers_pairwise[i]) {
+		case WLAN_CIPHER_SUITE_CCMP:
+			wsec |= AES_ENABLED;
+			break;
+		case WLAN_CIPHER_SUITE_TKIP:
+			wsec |= TKIP_ENABLED;
+			break;
+		case WLAN_CIPHER_SUITE_WEP40:
+		case WLAN_CIPHER_SUITE_WEP104:
+			wsec |= WEP_ENABLED;
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
+	if (sme->crypto.cipher_group == WLAN_CIPHER_SUITE_TKIP)
+		wsec |= TKIP_ENABLED;
+	if (!wsec && sme->privacy)
+		wsec = WEP_ENABLED;
+	for (i = 0; i < sme->crypto.n_akm_suites; i++) {
+		bool wpa1 = sme->crypto.wpa_versions & NL80211_WPA_VERSION_1;
+
+		akm = sme->crypto.akm_suites[i];
+		if (akm == WLAN_AKM_SUITE_PSK)
+			wpa_auth |= wpa1 ? WPA_AUTH_PSK : WPA2_AUTH_PSK;
+		else if (akm == WLAN_AKM_SUITE_8021X)
+			wpa_auth |= wpa1 ? WPA_AUTH_UNSPECIFIED :
+				WPA2_AUTH_UNSPECIFIED;
+		else
+			return -EOPNOTSUPP;	/* SAE como cliente: ainda nao */
+	}
+
+	cfg->sta_connected = false;
+	wl_cfg_radio_cfg(cfg);
+	wl_cfg_ioctl_int(p, WLC_UP, 0);
+	wl_cfg_iovar_int(p, "sup_wpa", 0);
+	wl_cfg_ioctl_int(p, WLC_SET_AUTH,
+		sme->auth_type == NL80211_AUTHTYPE_SHARED_KEY ? 1 : 0);
+	wl_cfg_ioctl_int(p, WLC_SET_WSEC, wsec);
+	wl_cfg_ioctl_int(p, WLC_SET_WPA_AUTH, wpa_auth);
+
+	*(u32 *)jp = sme->ssid_len;
+	memcpy(jp + 4, sme->ssid, sme->ssid_len);
+	if (sme->bssid)
+		memcpy(jp + 36, sme->bssid, ETH_ALEN);
+	else
+		eth_broadcast_addr(jp + 36);
+	if (sme->channel) {
+		*(s32 *)(jp + 36 + 8) = 1;
+		*(u16 *)(jp + 36 + 12) = wl_cfg_chan_to_cs(sme->channel);
+	}
+	return wl_cfg_ioctl(p, WLC_SET_SSID, jp, WL_JOIN_LEN);
 }
 
 static int wl_cfg_disconnect(struct wiphy *wiphy, struct net_device *dev,
 	u16 reason_code)
 {
-	return -EOPNOTSUPP;
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	bool was = cfg->sta_connected;
+
+	cfg->sta_connected = false;
+	wl_cfg_ioctl(wl_cfg_primary(cfg->wl), WLC_DISASSOC, NULL, 0);
+	netif_carrier_off(dev);
+	if (was)
+		cfg80211_disconnected(dev, reason_code, NULL, 0, true,
+			GFP_KERNEL);
+	return 0;
+}
+
+/* link no ar: entrega o BSS (bss_info do nucleo) e o resultado */
+static void wl_cfg_sta_work(struct work_struct *work)
+{
+	struct wl_cfg *cfg = container_of(work, struct wl_cfg, sta_work);
+	struct wl_vif *vif = cfg->vif[0];
+	struct cfg80211_bss *bss = NULL;
+	struct net_device *dev;
+	u8 *buf;
+
+	if (!vif || !cfg->sta)
+		return;
+	dev = wl_cfg_ifdev(vif->wlif);
+	buf = kzalloc(2048, GFP_KERNEL);
+	if (buf) {
+		*(u32 *)buf = 2048;
+		if (!wl_cfg_ioctl(vif->wlif, WLC_GET_BSS_INFO, buf, 2048))
+			bss = wl_cfg_scan_inform(cfg, buf + 4, 2048 - 4);
+		kfree(buf);
+	}
+	if (!bss) {
+		cfg80211_connect_result(dev, cfg->sta_bssid, NULL, 0, NULL, 0,
+			WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+		return;
+	}
+	cfg->sta_connected = true;
+	netif_carrier_on(dev);
+	cfg80211_connect_bss(dev, cfg->sta_bssid, bss, NULL, 0, NULL, 0,
+		WLAN_STATUS_SUCCESS, GFP_KERNEL, NL80211_TIMEOUT_UNSPECIFIED);
+}
+
+/* eventos do cliente (atomico) */
+static void wl_cfg_sta_event(struct wl_cfg *cfg, struct net_device *dev,
+	const struct wl_cfg_event *ev)
+{
+	switch (ev->type) {
+	case WLC_E_LINK:
+		if (ev->flags & 1) {
+			memcpy(cfg->sta_bssid, ev->addr, ETH_ALEN);
+			schedule_work(&cfg->sta_work);
+			break;
+		}
+		fallthrough;
+	case WLC_E_DEAUTH_IND:
+	case WLC_E_DISASSOC_IND:
+		if (cfg->sta_connected) {
+			cfg->sta_connected = false;
+			netif_carrier_off(dev);
+			cfg80211_disconnected(dev, ev->reason, NULL, 0, false,
+				GFP_ATOMIC);
+		}
+		break;
+	case WLC_E_SET_SSID:
+		if (ev->status && !cfg->sta_connected)
+			cfg80211_connect_result(dev, NULL, NULL, 0, NULL, 0,
+				WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_ATOMIC);
+		break;
+	}
 }
 
 static const struct cfg80211_ops wl_cfg_ops = {
@@ -1275,6 +1454,10 @@ void wl_cfg_event(struct wl_cfg *cfg, struct wl_if *wlif,
 		return;
 	dev = wl_cfg_ifdev(wlif);
 	vif = dev ? ndev_to_vif(dev) : NULL;
+	if (vif && vif->wdev.iftype == NL80211_IFTYPE_STATION) {
+		wl_cfg_sta_event(cfg, dev, ev);
+		return;
+	}
 	if (!vif || !vif->ap_up)
 		return;
 
@@ -1312,7 +1495,8 @@ static void wl_cfg_event_mask(struct wl_cfg *cfg)
 {
 	static const u8 evs[] = { WLC_E_DEAUTH, WLC_E_DEAUTH_IND,
 		WLC_E_ASSOC_IND, WLC_E_REASSOC_IND, WLC_E_DISASSOC,
-		WLC_E_DISASSOC_IND, WLC_E_MIC_ERROR, WLC_E_SCAN_COMPLETE };
+		WLC_E_DISASSOC_IND, WLC_E_MIC_ERROR, WLC_E_SCAN_COMPLETE,
+		WLC_E_SET_SSID, WLC_E_LINK };
 	struct wl_if *p = wl_cfg_primary(cfg->wl);
 	u8 mask[WL_EVENTING_MASK_LEN] = { 0 };
 	int i;
@@ -1349,7 +1533,8 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 		wl_cfg_bss_mac(cfg, i, cfg->addrs[i].addr);
 	wiphy->addresses = cfg->addrs;
 	wiphy->n_addresses = WL_CFG_MAX_BSS;
-	wiphy->interface_modes = BIT(NL80211_IFTYPE_AP);
+	wiphy->interface_modes = BIT(NL80211_IFTYPE_AP) |
+		BIT(NL80211_IFTYPE_STATION);
 	wiphy->iface_combinations = wl_if_comb;
 	wiphy->n_iface_combinations = ARRAY_SIZE(wl_if_comb);
 	wiphy->cipher_suites = wl_cipher_suites;
@@ -1362,6 +1547,7 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 	wiphy->features |= NL80211_FEATURE_SAE | NL80211_FEATURE_AP_SCAN;
 	wiphy->max_scan_ssids = 1;
 	INIT_DELAYED_WORK(&cfg->scan_work, wl_cfg_scan_work);
+	INIT_WORK(&cfg->sta_work, wl_cfg_sta_work);
 	wiphy->max_ap_assoc_sta = 128;
 	/* sem available_antennas: exigiria set/get_antenna */
 	wiphy->reg_notifier = wl_cfg_reg_notifier;
@@ -1415,6 +1601,7 @@ void wl_cfg_detach(struct wl_cfg *cfg)
 		return;
 	wiphy = cfg->wiphy;
 	cancel_delayed_work_sync(&cfg->scan_work);
+	cancel_work_sync(&cfg->sta_work);
 	if (cfg->scan_req) {
 		struct cfg80211_scan_info info = { .aborted = true };
 
