@@ -10,7 +10,7 @@ include $(INCLUDE_DIR)/package.mk
 define KernelPackage/wl-r7000
   SUBMENU:=Wireless Drivers
   TITLE:=Broadcom wl 7.14 (BCM4360) com nucleo binario do DD-WRT
-  DEPENDS:=@TARGET_bcm53xx +kmod-nf-conntrack +kmod-cfg80211
+  DEPENDS:=@TARGET_bcm53xx +kmod-nf-conntrack +kmod-cfg80211 +@DRIVER_11AC_SUPPORT
   FILES:=$(PKG_BUILD_DIR)/wl.ko
 endef
 

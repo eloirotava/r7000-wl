@@ -45,7 +45,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: sdk
-          key: sdk-cfg80211-v2-${{ env.SDK_RUN }}
+          key: sdk-cfg80211-v3-${{ env.SDK_RUN }}
 
       - name: SDK da imagem
         if: steps.sdk.outputs.cache-hit != 'true'
@@ -75,6 +75,8 @@ jobs:
           CONFIG_PACKAGE_kmod-cfg80211=m
           CONFIG_PACKAGE_wpad-mbedtls=m
           CONFIG_PACKAGE_iw=m
+          # o wl e 802.11ac: hostapd com ieee80211ac/vht_* (= +@DRIVER_11AC_SUPPORT)
+          CONFIG_DRIVER_11AC_SUPPORT=y
           EOF
           sed -i 's/^ *//' .config
           make defconfig

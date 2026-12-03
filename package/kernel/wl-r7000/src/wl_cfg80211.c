@@ -936,6 +936,44 @@ static int wl_cfg_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return cfg->chanspec ? 0 : -ENODATA;
 }
 
+/* ---------------- parametros do phy ---------------- */
+
+static int wl_cfg_set_wiphy_params(struct wiphy *wiphy, int radio_idx,
+	u32 changed)
+{
+	/* rts/frag/distance/retry: o nucleo usa os padroes dele */
+	return 0;
+}
+
+static int wl_cfg_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
+	int radio_idx, enum nl80211_tx_power_setting type, int mbm)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	s32 q;
+
+	if (type == NL80211_TX_POWER_AUTOMATIC)
+		q = 127 * 4;		/* limite do CLM do pais */
+	else
+		q = mbm / 25;		/* mBm -> 1/4 dBm */
+	return wl_cfg_iovar(wl_cfg_primary(cfg->wl), "qtxpower", &q,
+		sizeof(q), true);
+}
+
+static int wl_cfg_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
+	int radio_idx, unsigned int link_id, int *dbm)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	s32 q = 0;
+	int err;
+
+	err = wl_cfg_iovar(wl_cfg_primary(cfg->wl), "qtxpower", &q, sizeof(q),
+		false);
+	if (err)
+		return err;
+	*dbm = (q & 0xff) / 4;
+	return 0;
+}
+
 /* ---------------- frames de gerencia (SAE) ---------------- */
 
 struct wl_cfg_tx {
@@ -1031,6 +1069,9 @@ static const struct cfg80211_ops wl_cfg_ops = {
 	.dump_station		= wl_cfg_dump_station,
 	.get_channel		= wl_cfg_get_channel,
 	.mgmt_tx		= wl_cfg_mgmt_tx,
+	.set_wiphy_params	= wl_cfg_set_wiphy_params,
+	.set_tx_power		= wl_cfg_set_tx_power,
+	.get_tx_power		= wl_cfg_get_tx_power,
 };
 
 /* ---------------- eventos do nucleo (WL_LOCK, atomico) ---------------- */
