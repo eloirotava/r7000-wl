@@ -97,6 +97,10 @@ static struct wpa3_bss wpa3_bss[WPA3_MAX_BSS];
 static DEFINE_SPINLOCK(wpa3_lock);	/* so para a tabela */
 static bool wpa3_mute_auth;		/* dentro do Auth Open sintetico */
 
+static bool wpa3_debug;
+module_param(wpa3_debug, bool, 0644);
+MODULE_PARM_DESC(wpa3_debug, "loga os frames de Auth SAE e o tx de gerencia");
+
 static wl_iem_calc_fn orig_rsn_calc;
 static wl_iem_build_fn orig_rsn_build;
 
@@ -203,6 +207,10 @@ int wlh_wlc_ap_authresp(void *ap, void *bsscfg, void *hdr, void *body,
 	if (body_len < 6 || get_unaligned_le16(body) != WLAN_AUTH_SAE_ALG)
 		return wlc_ap_authresp(ap, bsscfg, hdr, body, body_len, a6, a7);
 
+	if (wpa3_debug)
+		pr_info("wl_wpa3: rx auth SAE de %pM seq %u status %u len %u\n",
+			(u8 *)hdr + 10, get_unaligned_le16((u8 *)body + 2),
+			get_unaligned_le16((u8 *)body + 4), body_len);
 	b = wpa3_find(bsscfg, true);
 	if (b) {
 		b->ap = ap;
@@ -245,6 +253,8 @@ static void wpa3_sae_done(void *bsscfg, const u8 *sta)
 	memcpy(h.addr2, sta, ETH_ALEN);
 	memcpy(h.addr3, BSSCFG_BSSID(bsscfg), ETH_ALEN);
 
+	if (wpa3_debug)
+		pr_info("wl_wpa3: SAE ok, Auth Open sintetico de %pM\n", sta);
 	wpa3_mute_auth = true;
 	wlc_ap_authresp(b->ap, bsscfg, &h, body, sizeof(body), b->a6, b->a7);
 	wpa3_mute_auth = false;
@@ -262,6 +272,9 @@ int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len)
 	if (len < 24)
 		return -EINVAL;
 	blen = len - 24;
+	if (wpa3_debug)
+		pr_info("wl_wpa3: tx fc 0x%04x para %pM len %zu\n",
+			le16_to_cpu(m->frame_control), m->da, len);
 	p = wlc_frame_get_mgmt(wlc, le16_to_cpu(m->frame_control), m->da,
 		m->sa, m->bssid, blen, &body);
 	if (!p)
