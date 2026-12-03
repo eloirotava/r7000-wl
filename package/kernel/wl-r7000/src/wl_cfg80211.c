@@ -50,6 +50,7 @@ struct wl_cfg {
 	u64			cookie;
 	struct cfg80211_scan_request *scan_req;
 	struct delayed_work	scan_work;
+	u8			bw_mask;	/* bw_cap do AP: 1/3/7 */
 	/* modo cliente (so o BSS primario, sem APs) */
 	bool			sta;
 	bool			sta_connected;
@@ -324,13 +325,17 @@ static int wl_cfg_radio_cfg(struct wl_cfg *cfg)
 	wl_cfg_iovar_int(p, "pktc", 0);
 	wl_cfg_iovar_int(p, "mbss", cfg->mbss);
 	{
-		/* bw_cap do 2.4 vem 0x1 (so 20 MHz): HT40 do hostapd seria
-		 * recusado.  {banda (1=5G, 2=2G), mascara 20/40/80} */
-		s32 bw[2] = { 2, 0x3 };
+		/*
+		 * {banda (1=5G, 2=2G), mascara 20/40/80}.  O 2.4 vem 0x1: HT40
+		 * do hostapd seria recusado.  Mas o bw_cap maior que a largura
+		 * em uso estraga o enlace (cliente HT20 cai para 1 Mbit/s):
+		 * segue a largura que o hostapd escolheu.
+		 */
+		s32 bw[2] = { 2, cfg->bw_mask ? cfg->bw_mask & 0x3 : 0x1 };
 
 		wl_cfg_iovar(p, "bw_cap", bw, sizeof(bw), true);
 		bw[0] = 1;
-		bw[1] = 0x7;
+		bw[1] = cfg->bw_mask ? cfg->bw_mask : 0x7;
 		wl_cfg_iovar(p, "bw_cap", bw, sizeof(bw), true);
 	}
 	wl_cfg_apply_country(cfg);
@@ -645,6 +650,16 @@ static int wl_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 
 	/* radio: primeira BSS no ar ou mudanca de canal */
 	if (!others || cs != cfg->chanspec || cfg->country_pending) {
+		switch (s->chandef.width) {
+		case NL80211_CHAN_WIDTH_40:
+			cfg->bw_mask = 0x3;
+			break;
+		case NL80211_CHAN_WIDTH_80:
+			cfg->bw_mask = 0x7;
+			break;
+		default:
+			cfg->bw_mask = 0x1;
+		}
 		wl_cfg_radio_cfg(cfg);
 		err = wl_cfg_iovar(p, "chanspec", &cs, sizeof(cs), true);
 		if (err) {
@@ -724,6 +739,7 @@ static int wl_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	if (!wl_cfg_any_ap_up(cfg)) {
 		wl_cfg_ioctl_int(wl_cfg_primary(cfg->wl), WLC_DOWN, 0);
 		cfg->chanspec = 0;
+		cfg->bw_mask = 0;
 	}
 	return 0;
 }
