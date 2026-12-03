@@ -310,6 +310,16 @@ static int wl_cfg_radio_cfg(struct wl_cfg *cfg)
 	wl_cfg_ioctl_int(p, WLC_SET_INFRA, 1);
 	wl_cfg_iovar_int(p, "pktc", 0);
 	wl_cfg_iovar_int(p, "mbss", cfg->mbss);
+	{
+		/* bw_cap do 2.4 vem 0x1 (so 20 MHz): HT40 do hostapd seria
+		 * recusado.  {banda (1=5G, 2=2G), mascara 20/40/80} */
+		s32 bw[2] = { 2, 0x3 };
+
+		wl_cfg_iovar(p, "bw_cap", bw, sizeof(bw), true);
+		bw[0] = 1;
+		bw[1] = 0x7;
+		wl_cfg_iovar(p, "bw_cap", bw, sizeof(bw), true);
+	}
 	wl_cfg_apply_country(cfg);
 	cfg->radio_cfg = true;
 	return 0;
