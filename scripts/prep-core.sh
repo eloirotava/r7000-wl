@@ -28,7 +28,8 @@ tmp=$(mktemp -d)
 # original continua definida e e chamada pelo gancho.  Codigo do nucleo
 # intocado.
 hooks="wlc.o:wlc_ap_authresp wlc_ap.o:wlc_sendauth
-wlc_akm_ie.o:bcmwpa_akm2WPAauth wlc_akm_ie.o:wlc_iem_add_build_fn_mft"
+wlc_akm_ie.o:bcmwpa_akm2WPAauth wlc_akm_ie.o:wlc_iem_add_build_fn_mft
+wlc_akm_ie.o:wlc_iem_add_parse_fn_mft"
 hobjs=""
 for o in $objs; do
 	b=$(basename "$o")
