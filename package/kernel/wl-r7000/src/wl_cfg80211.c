@@ -54,7 +54,7 @@ struct wl_cfg {
 	bool			sta;
 	bool			sta_connected;
 	u8			sta_bssid[ETH_ALEN];
-	struct work_struct	sta_work;
+	struct delayed_work	sta_work;	/* delayed: cancel_*_sync nao-GPL */
 };
 
 /* radios registrados, para achar o vif pelo bsscfg nos ganchos do nucleo */
@@ -1352,7 +1352,8 @@ static int wl_cfg_disconnect(struct wiphy *wiphy, struct net_device *dev,
 /* link no ar: entrega o BSS (bss_info do nucleo) e o resultado */
 static void wl_cfg_sta_work(struct work_struct *work)
 {
-	struct wl_cfg *cfg = container_of(work, struct wl_cfg, sta_work);
+	struct wl_cfg *cfg = container_of(to_delayed_work(work), struct wl_cfg,
+		sta_work);
 	struct wl_vif *vif = cfg->vif[0];
 	struct cfg80211_bss *bss = NULL;
 	struct net_device *dev;
@@ -1387,7 +1388,7 @@ static void wl_cfg_sta_event(struct wl_cfg *cfg, struct net_device *dev,
 	case WLC_E_LINK:
 		if (ev->flags & 1) {
 			memcpy(cfg->sta_bssid, ev->addr, ETH_ALEN);
-			schedule_work(&cfg->sta_work);
+			schedule_delayed_work(&cfg->sta_work, 0);
 			break;
 		}
 		fallthrough;
@@ -1547,7 +1548,7 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 	wiphy->features |= NL80211_FEATURE_SAE | NL80211_FEATURE_AP_SCAN;
 	wiphy->max_scan_ssids = 1;
 	INIT_DELAYED_WORK(&cfg->scan_work, wl_cfg_scan_work);
-	INIT_WORK(&cfg->sta_work, wl_cfg_sta_work);
+	INIT_DELAYED_WORK(&cfg->sta_work, wl_cfg_sta_work);
 	wiphy->max_ap_assoc_sta = 128;
 	/* sem available_antennas: exigiria set/get_antenna */
 	wiphy->reg_notifier = wl_cfg_reg_notifier;
@@ -1601,7 +1602,7 @@ void wl_cfg_detach(struct wl_cfg *cfg)
 		return;
 	wiphy = cfg->wiphy;
 	cancel_delayed_work_sync(&cfg->scan_work);
-	cancel_work_sync(&cfg->sta_work);
+	cancel_delayed_work_sync(&cfg->sta_work);
 	if (cfg->scan_req) {
 		struct cfg80211_scan_info info = { .aborted = true };
 
