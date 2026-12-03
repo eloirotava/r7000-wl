@@ -39,13 +39,13 @@ jobs:
             binutils-arm-linux-gnueabi
 
       # SDK com o cfg80211 e o espaco de usuario ja compilados: so muda com o
-      # run do SDK ou com este workflow
+      # run do SDK (suba o v2 se mudar a lista de pacotes compilados)
       - name: Cache do SDK compilado
         id: sdk
         uses: actions/cache/restore@v4
         with:
           path: sdk
-          key: sdk-cfg80211-v1-${{ env.SDK_RUN }}-${{ hashFiles('.github/workflows/wl-cfg.yml') }}
+          key: sdk-cfg80211-v2-${{ env.SDK_RUN }}
 
       - name: SDK da imagem
         if: steps.sdk.outputs.cache-hit != 'true'
@@ -136,7 +136,7 @@ jobs:
           for m in compat cfg80211; do
             find sdk/build_dir/target-*/linux-*/mac80211-regular -name "$m.ko" -exec cp {} out/ \; 2>/dev/null
           done
-          find sdk/bin \( -name 'kmod-wl-r7000*' -o -name 'kmod-cfg80211*' -o -name 'wpad-mbedtls*' \
+          find sdk/bin \( -name 'kmod-wl-r7000*' -o -name 'kmod-cfg80211*' -o -name 'wpad-mbedtls*' -o -name 'hostapd-common*' \
             -o -name 'iw-*' -o -name 'iw_*' -o -name 'libmbedtls*' -o -name 'libnl-tiny*' \
             -o -name 'libubox*' -o -name 'libubus*' -o -name 'libucode*' \) -exec cp {} out/ \;
           ls -la out
