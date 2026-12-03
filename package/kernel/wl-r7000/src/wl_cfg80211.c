@@ -167,7 +167,11 @@ static int wl_cfg_bands(struct wl_cfg *cfg)
 		cfg->band2g.band = NL80211_BAND_2GHZ;
 		cfg->band2g.channels = ch;
 		cfg->band2g.n_channels = ARRAY_SIZE(wl_chan2g);
-		cfg->band2g.bitrates = (struct ieee80211_rate *)wl_rates;
+		/* o wiphy_register escreve nos flags das taxas: copia gravavel */
+		cfg->band2g.bitrates = kmemdup(wl_rates, sizeof(wl_rates),
+			GFP_KERNEL);
+		if (!cfg->band2g.bitrates)
+			return -ENOMEM;
 		cfg->band2g.n_bitrates = ARRAY_SIZE(wl_rates);
 		wl_cfg_set_caps(&cfg->band2g, false);
 		wiphy->bands[NL80211_BAND_2GHZ] = &cfg->band2g;
@@ -179,7 +183,10 @@ static int wl_cfg_bands(struct wl_cfg *cfg)
 		cfg->band5g.band = NL80211_BAND_5GHZ;
 		cfg->band5g.channels = ch;
 		cfg->band5g.n_channels = ARRAY_SIZE(wl_chan5g);
-		cfg->band5g.bitrates = (struct ieee80211_rate *)WL_RATES_A;
+		cfg->band5g.bitrates = kmemdup(WL_RATES_A,
+			WL_N_RATES_A * sizeof(*wl_rates), GFP_KERNEL);
+		if (!cfg->band5g.bitrates)
+			return -ENOMEM;
 		cfg->band5g.n_bitrates = WL_N_RATES_A;
 		wl_cfg_set_caps(&cfg->band5g, true);
 		wiphy->bands[NL80211_BAND_5GHZ] = &cfg->band5g;
@@ -951,13 +958,12 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 		WIPHY_FLAG_4ADDR_AP;
 	wiphy->ap_sme_capa = 1;
 	wiphy->max_ap_assoc_sta = 128;
-	wiphy->available_antennas_tx = 0x7;
-	wiphy->available_antennas_rx = 0x7;
+	/* sem available_antennas: exigiria set/get_antenna */
 	wiphy->reg_notifier = wl_cfg_reg_notifier;
 
 	err = wl_cfg_bands(cfg);
 	if (err)
-		goto err_free;
+		goto err_bands;
 
 	wl_cfg_event_mask(cfg);
 
@@ -983,6 +989,8 @@ err_vif:
 err_bands:
 	kfree(cfg->band2g.channels);
 	kfree(cfg->band5g.channels);
+	kfree(cfg->band2g.bitrates);
+	kfree(cfg->band5g.bitrates);
 err_free:
 	wiphy_free(wiphy);
 	return err;
@@ -1000,5 +1008,7 @@ void wl_cfg_detach(struct wl_cfg *cfg)
 	kfree(cfg->vif[0]);
 	kfree(cfg->band2g.channels);
 	kfree(cfg->band5g.channels);
+	kfree(cfg->band2g.bitrates);
+	kfree(cfg->band5g.bitrates);
 	wiphy_free(wiphy);
 }
