@@ -126,25 +126,17 @@ static const struct ieee80211_txrx_stypes wl_mgmt_stypes[NUM_NL80211_IFTYPES] = 
 
 static const struct ieee80211_iface_limit wl_if_limits[] = {
 	{ .max = WL_CFG_MAX_BSS, .types = BIT(NL80211_IFTYPE_AP) },
-};
-
-static const struct ieee80211_iface_limit wl_if_limits_sta[] = {
 	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) },
 };
 
 static const struct ieee80211_iface_combination wl_if_comb[] = {
 	{
+		/* AP e cliente nao convivem (change_vif/add_vif recusam) */
 		.limits = wl_if_limits,
 		.n_limits = ARRAY_SIZE(wl_if_limits),
 		.max_interfaces = WL_CFG_MAX_BSS,
 		.num_different_channels = 1,
 		.beacon_int_infra_match = true,
-	},
-	{	/* cliente: sozinho no radio (sem apsta por enquanto) */
-		.limits = wl_if_limits_sta,
-		.n_limits = ARRAY_SIZE(wl_if_limits_sta),
-		.max_interfaces = 1,
-		.num_different_channels = 1,
 	},
 };
 
