@@ -58,6 +58,16 @@ extern void *wlc_frame_get_mgmt(void *wlc, u16 fc, const u8 *da,
 	const u8 *sa, const u8 *bssid, unsigned int body_len, u8 **pbody);
 extern int wlc_sendmgmt(void *wlc, void *p, void *qi, void *scb);
 
+/* ganchos (chamados pelo nucleo no lugar dos originais; ver prep-core.sh) */
+int wlh_bcmwpa_akm2WPAauth(u8 *akm, u32 *auth);
+int wlh_wlc_iem_add_build_fn_mft(void *iem, u16 fstbmp, u8 id,
+	wl_iem_calc_fn calc, wl_iem_build_fn build, void *ctx);
+int wlh_wlc_ap_authresp(void *ap, void *bsscfg, void *hdr, void *body,
+	unsigned int body_len, unsigned long a6, unsigned long a7);
+void *wlh_wlc_sendauth(void *bsscfg, void *a1, void *a2, void *a3,
+	unsigned long s0, unsigned long s1, unsigned long s2, unsigned long s3,
+	unsigned long s4, unsigned long s5);
+
 #define BSSCFG_WLC(c)		(*(void **)(c))
 #define BSSCFG_WLCIF(c)		(*(void **)((u8 *)(c) + 12))
 #define BSSCFG_BSSID(c)		((u8 *)(c) + 200)
