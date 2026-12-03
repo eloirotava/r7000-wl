@@ -499,8 +499,9 @@ static bool wl_pmf_robust_cat(u8 cat)
 
 /*
  * f: cabecalho(24) | CCMP(8) | cifrado | MIC(8) | FCS(4) (o wlc_recv
- * recebe com FCS e o tira depois).  Sucesso: devolve 1 e
- * deixa em f+8 o cabecalho sem o bit Protected seguido do corpo em claro.
+ * recebe com FCS e o tira depois).  Sucesso: devolve 1 com o corpo em
+ * claro logo apos o cabecalho (que fica no lugar: o wlc_recv guarda o
+ * ponteiro) e sem o bit Protected; quem chama encurta o fim em 16.
  */
 int wl_wpa3_rx_mgmt(u8 *f, unsigned int len);
 
@@ -533,15 +534,14 @@ int wl_wpa3_rx_mgmt(u8 *f, unsigned int len)
 	s->rx_pn = pn;
 	s->mfp = true;
 	wl_pmf_rx_ok++;
-	memcpy(f + 32, pt, dl - 8);
-	memmove(f + 8, f, 24);
-	f[8 + 1] &= ~0x40;
+	memcpy(f + 24, pt, dl - 8);
+	f[1] &= ~0x40;
 	ret = 1;
 out:
 	spin_unlock_irqrestore(&wl_pmf_lock, fl);
 	if (wpa3_debug && ret)
 		pr_info("wl pmf: rx st 0x%02x cat %u len %u %s\n",
-			ret > 0 ? f[8] : f[0], ret > 0 ? f[32] : 255, dl,
+			f[0], ret > 0 ? f[24] : 255, dl,
 			ret > 0 ? "ok" : "falhou");
 	return ret;
 }

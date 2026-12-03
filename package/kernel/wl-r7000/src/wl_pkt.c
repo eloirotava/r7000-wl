@@ -246,9 +246,8 @@ void *wlh_skb_pull(struct wl_pkt *p, unsigned int n)
 
 	if (r && p->len >= 24 + 8 + 1 + 8 && (r[0] & 0x0c) == 0 &&
 	    (r[1] & 0x40) && wl_wpa3_rx_mgmt(r, p->len) > 0) {
-		/* cabecalho andou 8 para frente; sai o MIC do fim */
-		wlp_shrink(p, 8, 8);
-		r = p->data;
+		/* corpo em claro apos o cabecalho: sobram 16 no fim */
+		wlp_shrink(p, 0, 16);
 	}
 	return r;
 }
