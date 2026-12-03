@@ -152,6 +152,10 @@ void wlp_exit(void);
 /* operacoes so na imitacao (tambem chamadas pelo nucleo: prep-core.sh) */
 void *wlp_push(struct wl_pkt *p, unsigned int n);
 void *wlp_pull(struct wl_pkt *p, unsigned int n);
+u8 *wlp_data_of(struct wl_pkt *p);
+unsigned int wlp_len_of(struct wl_pkt *p);
+void wlp_shrink(struct wl_pkt *p, unsigned int head, unsigned int tail);
+void *wlh_skb_pull(struct wl_pkt *p, unsigned int n);
 
 static inline void wlp_trim(struct wl_pkt *p, unsigned int len)
 {
