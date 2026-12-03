@@ -16,6 +16,7 @@
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <net/cfg80211.h>
 #include <linux/unaligned.h>
 
@@ -47,6 +48,8 @@ struct wl_cfg {
 	struct mac_address	addrs[WL_CFG_MAX_BSS];
 	u32			freq;		/* canal de controle em uso (MHz) */
 	u64			cookie;
+	struct cfg80211_scan_request *scan_req;
+	struct delayed_work	scan_work;
 };
 
 /* radios registrados, para achar o vif pelo bsscfg nos ganchos do nucleo */
@@ -987,6 +990,144 @@ static int wl_cfg_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return 0;
 }
 
+/* ---------------- scan (coexistencia 20/40 do hostapd, LuCI) ---------------- */
+
+/* wl_scan_params_t e wl_bss_info_t v109 (offsets do wlioctl.h para ARM) */
+#define WL_SCAN_FIXED		64
+#define WL_SCAN_RES_FIXED	12
+#define BI_LENGTH		4
+#define BI_BSSID		8
+#define BI_BCNPRD		14
+#define BI_CAP			16
+#define BI_CHANSPEC		72
+#define BI_RSSI			78
+#define BI_IE_OFFSET		116
+#define BI_IE_LENGTH		120
+#define WL_SCAN_BUF		(16 * 1024)
+#define WL_SCAN_TIMEOUT		(10 * HZ)
+
+static u16 wl_cfg_chan_to_cs(struct ieee80211_channel *c)
+{
+	return c->hw_value | WL_CHANSPEC_BW_20 |
+		(c->band == NL80211_BAND_2GHZ ? WL_CHANSPEC_BAND_2G :
+		 WL_CHANSPEC_BAND_5G);
+}
+
+static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_if *p = wl_cfg_primary(cfg->wl);
+	int n = min_t(int, req->n_channels, 64), len, i, err;
+	u8 *sp;
+
+	if (cfg->scan_req)
+		return -EBUSY;
+	len = WL_SCAN_FIXED + n * sizeof(u16);
+	sp = kzalloc(len, GFP_KERNEL);
+	if (!sp)
+		return -ENOMEM;
+	if (req->n_ssids && req->ssids[0].ssid_len) {
+		*(u32 *)sp = req->ssids[0].ssid_len;
+		memcpy(sp + 4, req->ssids[0].ssid, req->ssids[0].ssid_len);
+	}
+	eth_broadcast_addr(sp + 36);			/* bssid */
+	sp[42] = 2;					/* bss_type: qualquer */
+	sp[43] = req->n_ssids ? 0 : 1;			/* ativo / passivo */
+	for (i = 44; i < 60; i += 4)			/* tempos: padrao */
+		*(s32 *)(sp + i) = -1;
+	*(u32 *)(sp + 60) = n;				/* canais, 0 ssids */
+	for (i = 0; i < n; i++)
+		((u16 *)(sp + WL_SCAN_FIXED))[i] =
+			wl_cfg_chan_to_cs(req->channels[i]);
+
+	/* antes do start_ap o radio esta em down: sobe em modo AP */
+	if (!wl_cfg_any_ap_up(cfg)) {
+		wl_cfg_radio_cfg(cfg);
+		wl_cfg_ioctl_int(p, WLC_UP, 0);
+	}
+	cfg->scan_req = req;
+	err = wl_cfg_ioctl(p, WLC_SCAN, sp, len);
+	kfree(sp);
+	if (err) {
+		cfg->scan_req = NULL;
+		return err;
+	}
+	schedule_delayed_work(&cfg->scan_work, WL_SCAN_TIMEOUT);
+	return 0;
+}
+
+static void wl_cfg_scan_inform(struct wl_cfg *cfg, const u8 *bi, u32 room)
+{
+	u32 len = get_unaligned_le32(bi + BI_LENGTH), ie_off, ie_len, freq;
+	u16 cs = get_unaligned_le16(bi + BI_CHANSPEC);
+	struct ieee80211_channel *chan;
+	struct cfg80211_bss *bss;
+	enum nl80211_band band;
+
+	if (len < 128 || len > room)
+		return;
+	ie_off = get_unaligned_le16(bi + BI_IE_OFFSET);
+	ie_len = get_unaligned_le32(bi + BI_IE_LENGTH);
+	if (ie_off + ie_len > len)
+		ie_len = 0;
+	band = (cs & 0xc000) == WL_CHANSPEC_BAND_2G ? NL80211_BAND_2GHZ :
+		NL80211_BAND_5GHZ;
+	/* canal de controle: em 20 MHz e o proprio; senao, o do DS/HT IE */
+	freq = ieee80211_channel_to_frequency(cs & 0xff, band);
+	if (ie_len) {
+		const u8 *ds = cfg80211_find_ie(WLAN_EID_DS_PARAMS,
+			bi + ie_off, ie_len);
+		const u8 *ht = cfg80211_find_ie(WLAN_EID_HT_OPERATION,
+			bi + ie_off, ie_len);
+
+		if (ht && ht[1] >= 1)
+			freq = ieee80211_channel_to_frequency(ht[2], band);
+		else if (ds && ds[1] >= 1)
+			freq = ieee80211_channel_to_frequency(ds[2], band);
+	}
+	chan = ieee80211_get_channel(cfg->wiphy, freq);
+	if (!chan)
+		return;
+	bss = cfg80211_inform_bss(cfg->wiphy, chan, CFG80211_BSS_FTYPE_UNKNOWN,
+		bi + BI_BSSID, 0, get_unaligned_le16(bi + BI_CAP),
+		get_unaligned_le16(bi + BI_BCNPRD), ie_len ? bi + ie_off : NULL,
+		ie_len, (s16)get_unaligned_le16(bi + BI_RSSI) * 100, GFP_KERNEL);
+	cfg80211_put_bss(cfg->wiphy, bss);
+}
+
+static void wl_cfg_scan_work(struct work_struct *work)
+{
+	struct wl_cfg *cfg = container_of(to_delayed_work(work),
+		struct wl_cfg, scan_work);
+	struct cfg80211_scan_info info = { .aborted = false };
+	u8 *buf;
+	u32 count, off, i, used;
+
+	if (!cfg->scan_req)
+		return;
+	buf = kzalloc(WL_SCAN_BUF, GFP_KERNEL);
+	if (buf) {
+		*(u32 *)buf = WL_SCAN_BUF;
+		if (!wl_cfg_ioctl(wl_cfg_primary(cfg->wl), WLC_SCAN_RESULTS, buf,
+		    WL_SCAN_BUF)) {
+			used = min_t(u32, get_unaligned_le32(buf), WL_SCAN_BUF);
+			count = get_unaligned_le32(buf + 8);
+			off = WL_SCAN_RES_FIXED;
+			for (i = 0; i < count && off + 128 <= used; i++) {
+				wl_cfg_scan_inform(cfg, buf + off, used - off);
+				off += get_unaligned_le32(buf + off + BI_LENGTH);
+			}
+		} else {
+			info.aborted = true;
+		}
+		kfree(buf);
+	} else {
+		info.aborted = true;
+	}
+	cfg80211_scan_done(cfg->scan_req, &info);
+	cfg->scan_req = NULL;
+}
+
 /* ---------------- frames de gerencia (SAE) ---------------- */
 
 struct wl_cfg_tx {
@@ -1083,6 +1224,7 @@ static const struct cfg80211_ops wl_cfg_ops = {
 	.dump_station		= wl_cfg_dump_station,
 	.get_channel		= wl_cfg_get_channel,
 	.mgmt_tx		= wl_cfg_mgmt_tx,
+	.scan			= wl_cfg_scan,
 	.set_wiphy_params	= wl_cfg_set_wiphy_params,
 	.set_tx_power		= wl_cfg_set_tx_power,
 	.get_tx_power		= wl_cfg_get_tx_power,
@@ -1097,7 +1239,14 @@ void wl_cfg_event(struct wl_cfg *cfg, struct wl_if *wlif,
 	struct wl_vif *vif;
 	struct station_info *sinfo;
 
-	if (!cfg || !wlif)
+	if (!cfg)
+		return;
+	if (ev->type == WLC_E_SCAN_COMPLETE) {
+		if (cfg->scan_req)
+			mod_delayed_work(system_wq, &cfg->scan_work, 0);
+		return;
+	}
+	if (!wlif)
 		return;
 	dev = wl_cfg_ifdev(wlif);
 	vif = dev ? ndev_to_vif(dev) : NULL;
@@ -1138,7 +1287,7 @@ static void wl_cfg_event_mask(struct wl_cfg *cfg)
 {
 	static const u8 evs[] = { WLC_E_DEAUTH, WLC_E_DEAUTH_IND,
 		WLC_E_ASSOC_IND, WLC_E_REASSOC_IND, WLC_E_DISASSOC,
-		WLC_E_DISASSOC_IND, WLC_E_MIC_ERROR };
+		WLC_E_DISASSOC_IND, WLC_E_MIC_ERROR, WLC_E_SCAN_COMPLETE };
 	struct wl_if *p = wl_cfg_primary(cfg->wl);
 	u8 mask[WL_EVENTING_MASK_LEN] = { 0 };
 	int i;
@@ -1185,7 +1334,9 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 		WIPHY_FLAG_4ADDR_AP;
 	wiphy->ap_sme_capa = 1;
 	wiphy->mgmt_stypes = wl_mgmt_stypes;
-	wiphy->features |= NL80211_FEATURE_SAE;
+	wiphy->features |= NL80211_FEATURE_SAE | NL80211_FEATURE_AP_SCAN;
+	wiphy->max_scan_ssids = 1;
+	INIT_DELAYED_WORK(&cfg->scan_work, wl_cfg_scan_work);
 	wiphy->max_ap_assoc_sta = 128;
 	/* sem available_antennas: exigiria set/get_antenna */
 	wiphy->reg_notifier = wl_cfg_reg_notifier;
@@ -1238,6 +1389,13 @@ void wl_cfg_detach(struct wl_cfg *cfg)
 	if (!cfg)
 		return;
 	wiphy = cfg->wiphy;
+	cancel_delayed_work_sync(&cfg->scan_work);
+	if (cfg->scan_req) {
+		struct cfg80211_scan_info info = { .aborted = true };
+
+		cfg80211_scan_done(cfg->scan_req, &info);
+		cfg->scan_req = NULL;
+	}
 	for (i = 0; i < WL_CFG_MAX_RADIOS; i++)
 		if (wl_cfgs[i] == cfg)
 			wl_cfgs[i] = NULL;
