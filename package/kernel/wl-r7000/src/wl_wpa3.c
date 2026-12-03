@@ -57,6 +57,7 @@ extern int wlc_iem_add_build_fn_mft(void *iem, u16 fstbmp, u8 id,
 extern void *wlc_frame_get_mgmt(void *wlc, u16 fc, const u8 *da,
 	const u8 *sa, const u8 *bssid, unsigned int body_len, u8 **pbody);
 extern int wlc_sendmgmt(void *wlc, void *p, void *qi, void *scb);
+extern void *wlc_scblookup(void *wlc, void *bsscfg, const u8 *ea);
 
 /* ganchos (chamados pelo nucleo no lugar dos originais; ver prep-core.sh) */
 int wlh_bcmwpa_akm2WPAauth(u8 *akm, u32 *auth);
@@ -211,6 +212,14 @@ int wlh_wlc_ap_authresp(void *ap, void *bsscfg, void *hdr, void *body,
 		pr_info("wl_wpa3: rx auth SAE de %pM seq %u status %u len %u\n",
 			(u8 *)hdr + 10, get_unaligned_le16((u8 *)body + 2),
 			get_unaligned_le16((u8 *)body + 4), body_len);
+	/*
+	 * O wlc_recv acha o bsscfg dos Auth com seq != 1 (o Confirm) pelo scb
+	 * do cliente; como o Commit nao passou pelo nucleo, cria o scb aqui
+	 * (sem estado: e o que o nucleo faria ao receber o Commit).
+	 */
+	if (get_unaligned_le16((u8 *)body + 2) == 1 &&
+	    !wlc_scblookup(BSSCFG_WLC(bsscfg), bsscfg, (u8 *)hdr + 10))
+		return 0;
 	b = wpa3_find(bsscfg, true);
 	if (b) {
 		b->ap = ap;
