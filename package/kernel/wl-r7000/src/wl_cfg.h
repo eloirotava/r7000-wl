@@ -157,6 +157,20 @@ void wl_cfg_detach(struct wl_cfg *cfg);
 void wl_cfg_event(struct wl_cfg *cfg, struct wl_if *wlif,
 	const struct wl_cfg_event *ev);
 
+/* executa fn(arg) com o perimetro e a trava do nucleo (contexto de processo) */
+int wl_cfg_locked(struct wl_info *wl, int (*fn)(void *arg), void *arg);
+/* bsscfg do nucleo desta interface (ponteiro opaco; chamar com a trava) */
+void *wl_cfg_bsscfg(struct wl_if *wlif);
+
+/* ---- SAE/WPA3 (wl_wpa3.c) ---- */
+/* RSN IE do hostapd no beacon/probe resp deste bsscfg (NULL = do nucleo) */
+void wl_wpa3_set_rsn(void *bsscfg, const u8 *ie);
+void wl_wpa3_forget(void *bsscfg);
+/* frame 802.11 completo -> ar; com a trava do nucleo */
+int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len);
+/* frame de gerencia recebido para o hostapd (wl_cfg80211.c; atomico) */
+void wl_cfg_rx_mgmt(void *bsscfg, const u8 *buf, size_t len);
+
 extern bool wl_cfg80211_mode;
 
 #endif /* _WL_CFG_H_ */

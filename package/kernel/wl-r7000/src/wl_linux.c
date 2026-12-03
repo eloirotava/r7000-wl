@@ -791,6 +791,23 @@ static int wl_cfg_do_ioctl(struct wl_info *wl, struct wlc_if *wlcif, int cmd,
 	return osl_error(bcmerr);
 }
 
+int wl_cfg_locked(struct wl_info *wl, int (*fn)(void *arg), void *arg)
+{
+	int ret;
+
+	mutex_lock(&wl->perimeter);
+	WL_LOCK(wl);
+	ret = fn(arg);
+	WL_UNLOCK(wl);
+	mutex_unlock(&wl->perimeter);
+	return ret;
+}
+
+void *wl_cfg_bsscfg(struct wl_if *wlif)
+{
+	return wlc_bsscfg_find_by_wlcif(wlif->wl->wlc, wlif->wlcif);
+}
+
 int wl_cfg_ioctl(struct wl_if *wlif, int cmd, void *buf, int len)
 {
 	return wl_cfg_do_ioctl(wlif->wl, wlif->wlcif, cmd, buf, len);

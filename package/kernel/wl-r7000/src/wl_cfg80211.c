@@ -17,6 +17,7 @@
 #include <linux/ieee80211.h>
 #include <linux/slab.h>
 #include <net/cfg80211.h>
+#include <linux/unaligned.h>
 
 #include "wl_cfg.h"
 
@@ -29,6 +30,7 @@ struct wl_vif {
 	int			bssidx;
 	bool			ap_up;
 	struct wl_cfg_ssid	ssid;
+	void			*bsscfg;	/* do nucleo (opaco), com o AP no ar */
 };
 
 struct wl_cfg {
@@ -42,7 +44,14 @@ struct wl_cfg {
 	bool			country_pending;
 	struct ieee80211_supported_band band2g;
 	struct ieee80211_supported_band band5g;
+	struct mac_address	addrs[WL_CFG_MAX_BSS];
+	u32			freq;		/* canal de controle em uso (MHz) */
+	u64			cookie;
 };
+
+/* radios registrados, para achar o vif pelo bsscfg nos ganchos do nucleo */
+#define WL_CFG_MAX_RADIOS	4
+static struct wl_cfg *wl_cfgs[WL_CFG_MAX_RADIOS];
 
 static int ccrev = -1;
 module_param(ccrev, int, 0644);
@@ -88,6 +97,17 @@ static const u32 wl_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_WEP104,
 	WLAN_CIPHER_SUITE_TKIP,
 	WLAN_CIPHER_SUITE_CCMP,
+	/* IGTK do PMF: aceito para o 4-way, BIP no ar ainda nao */
+	WLAN_CIPHER_SUITE_AES_CMAC,
+};
+
+/* hostapd faz o SAE: recebe os Auth (e Action) e transmite por mgmt_tx */
+static const struct ieee80211_txrx_stypes wl_mgmt_stypes[NUM_NL80211_IFTYPES] = {
+	[NL80211_IFTYPE_AP] = {
+		.tx = 0xffff,
+		.rx = BIT(IEEE80211_STYPE_AUTH >> 4) |
+			BIT(IEEE80211_STYPE_ACTION >> 4),
+	},
 };
 
 static const struct ieee80211_iface_limit wl_if_limits[] = {
@@ -485,8 +505,12 @@ static int wl_cfg_security(struct wl_vif *vif, struct cfg80211_crypto_settings *
 			if (wpa1)
 				wpa_auth |= WPA_AUTH_UNSPECIFIED;
 			break;
+		case WLAN_AKM_SUITE_SAE:
+			/* SAE no hostapd; para o nucleo e um PSK (wl_wpa3.c) */
+			wpa_auth |= WPA2_AUTH_PSK;
+			break;
 		default:
-			/* SAE, FT, SHA256...: ainda nao (ver docs/wpa3) */
+			/* FT, SHA256, OWE...: ainda nao */
 			return -EOPNOTSUPP;
 		}
 	}
@@ -497,6 +521,49 @@ static int wl_cfg_security(struct wl_vif *vif, struct cfg80211_crypto_settings *
 	wl_cfg_ioctl_int(vif->wlif, WLC_SET_EAP_RESTRICT,
 		wpa_auth != WPA_AUTH_DISABLED);
 	return 0;
+}
+
+static int wl_cfg_get_bsscfg(void *arg)
+{
+	struct wl_vif *vif = arg;
+
+	vif->bsscfg = wl_cfg_bsscfg(vif->wlif);
+	return vif->bsscfg ? 0 : -ENODEV;
+}
+
+/*
+ * O nucleo so sabe montar RSN IE de PSK/802.1X sem MFP.  Se o hostapd pede
+ * SAE ou MFP, o beacon/probe resp leva o RSN IE dele (wl_wpa3.c).
+ */
+static void wl_cfg_rsn_override(struct wl_vif *vif, const u8 *tail,
+	size_t tail_len)
+{
+	const u8 *ie = cfg80211_find_ie(WLAN_EID_RSN, tail, tail_len);
+	const u8 *pos, *end;
+	bool want = false;
+	int n;
+
+	if (!vif->bsscfg)
+		return;
+	if (ie && ie[1] >= 2 + 4) {
+		/* versao(2) grupo(4) n+pares n+akms caps */
+		pos = ie + 2 + 2 + 4;
+		end = ie + 2 + ie[1];
+		if (pos + 2 <= end) {
+			n = get_unaligned_le16(pos);
+			pos += 2 + 4 * n;
+		}
+		if (pos + 2 <= end) {
+			n = get_unaligned_le16(pos);
+			for (pos += 2; n-- > 0 && pos + 4 <= end; pos += 4)
+				if (get_unaligned_be32(pos) == WLAN_AKM_SUITE_SAE)
+					want = true;
+		}
+		/* MFPC/MFPR */
+		if (pos + 2 <= end && (pos[0] & 0xc0))
+			want = true;
+	}
+	wl_wpa3_set_rsn(vif->bsscfg, want ? ie : NULL);
 }
 
 static int wl_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
@@ -536,6 +603,10 @@ static int wl_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	err = wl_cfg_security(vif, &s->crypto, s->privacy);
 	if (err)
 		return err;
+	if (s->chandef.chan)
+		cfg->freq = s->chandef.chan->center_freq;
+	wl_cfg_locked(cfg->wl, wl_cfg_get_bsscfg, vif);
+	wl_cfg_rsn_override(vif, s->beacon.tail, s->beacon.tail_len);
 	wl_cfg_ioctl_int(vif->wlif, WLC_SET_CLOSED,
 		s->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE);
 
@@ -564,7 +635,13 @@ static int wl_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 static int wl_cfg_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 	struct cfg80211_ap_update *info)
 {
-	/* beacon/probe resp sao montados pelo nucleo */
+	/* beacon/probe resp sao montados pelo nucleo; so o RSN IE pode vir
+	 * do hostapd (vale no proximo beacon) */
+	struct wl_vif *vif = ndev_to_vif(dev);
+
+	if (vif && info->beacon.tail)
+		wl_cfg_rsn_override(vif, info->beacon.tail,
+			info->beacon.tail_len);
 	return 0;
 }
 
@@ -578,6 +655,9 @@ static int wl_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 		return 0;
 	vif->ap_up = false;
 	netif_carrier_off(dev);
+	if (vif->bsscfg)
+		wl_wpa3_forget(vif->bsscfg);
+	vif->bsscfg = NULL;
 	wl_cfg_bss_updown(cfg, vif->bssidx, false);
 	if (!wl_cfg_any_ap_up(cfg)) {
 		wl_cfg_ioctl_int(wl_cfg_primary(cfg->wl), WLC_DOWN, 0);
@@ -616,6 +696,9 @@ static int wl_cfg_add_key(struct wiphy *wiphy, struct net_device *dev,
 	case WLAN_CIPHER_SUITE_CCMP:
 		key.algo = CRYPTO_ALGO_AES_CCM;
 		break;
+	case WLAN_CIPHER_SUITE_AES_CMAC:
+		/* IGTK: o hostapd a entrega no 4-way; o nucleo nao faz BIP */
+		return 0;
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -853,6 +936,65 @@ static int wl_cfg_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return cfg->chanspec ? 0 : -ENODATA;
 }
 
+/* ---------------- frames de gerencia (SAE) ---------------- */
+
+struct wl_cfg_tx {
+	struct wl_vif	*vif;
+	const u8	*buf;
+	size_t		len;
+};
+
+static int wl_cfg_mgmt_tx_locked(void *arg)
+{
+	struct wl_cfg_tx *t = arg;
+
+	if (!t->vif->bsscfg)
+		return -ENETDOWN;
+	return wl_wpa3_mgmt_tx(t->vif->bsscfg, t->buf, t->len);
+}
+
+static int wl_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
+	struct cfg80211_mgmt_tx_params *params, u64 *cookie)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_cfg_tx t = {
+		.vif = wdev_to_vif(wdev), .buf = params->buf, .len = params->len,
+	};
+	int err;
+
+	if (!t.vif || !t.vif->ap_up)
+		return -ENETDOWN;
+	err = wl_cfg_locked(cfg->wl, wl_cfg_mgmt_tx_locked, &t);
+	if (err)
+		return err;
+	*cookie = ++cfg->cookie;
+	/* sem status de tx do nucleo: o hostapd so usa para log no SAE */
+	cfg80211_mgmt_tx_status(wdev, *cookie, params->buf, params->len, true,
+		GFP_KERNEL);
+	return 0;
+}
+
+void wl_cfg_rx_mgmt(void *bsscfg, const u8 *buf, size_t len)
+{
+	int r, i;
+
+	for (r = 0; r < WL_CFG_MAX_RADIOS; r++) {
+		struct wl_cfg *cfg = wl_cfgs[r];
+
+		if (!cfg)
+			continue;
+		for (i = 0; i < WL_CFG_MAX_BSS; i++) {
+			struct wl_vif *vif = cfg->vif[i];
+
+			if (vif && vif->ap_up && vif->bsscfg == bsscfg) {
+				cfg80211_rx_mgmt(&vif->wdev, cfg->freq, 0, buf,
+					len, 0);
+				return;
+			}
+		}
+	}
+}
+
 /*
  * Modo cliente ainda nao: connect/disconnect existem porque o hostapd so
  * aceita o driver nl80211 se o phy anuncia auth (SoftMAC) ou connect
@@ -888,6 +1030,7 @@ static const struct cfg80211_ops wl_cfg_ops = {
 	.get_station		= wl_cfg_get_station,
 	.dump_station		= wl_cfg_dump_station,
 	.get_channel		= wl_cfg_get_channel,
+	.mgmt_tx		= wl_cfg_mgmt_tx,
 };
 
 /* ---------------- eventos do nucleo (WL_LOCK, atomico) ---------------- */
@@ -957,7 +1100,7 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 	struct wl_cfg *cfg;
 	struct wl_if *p = wl_cfg_primary(wl);
 	struct net_device *dev = wl_cfg_ifdev(p);
-	int err;
+	int err, i;
 
 	wiphy = wiphy_new(&wl_cfg_ops, sizeof(*cfg));
 	if (!wiphy)
@@ -968,6 +1111,15 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 
 	set_wiphy_dev(wiphy, wl_cfg_device(wl));
 	memcpy(wiphy->perm_addr, wl_cfg_hwaddr(wl), ETH_ALEN);
+	/*
+	 * Enderecos que o nucleo aceita por BSS: o wifi-scripts usa o n-esimo
+	 * desta lista para o BSS n quando address_mask nao e dado.
+	 */
+	memcpy(cfg->addrs[0].addr, wl_cfg_hwaddr(wl), ETH_ALEN);
+	for (i = 1; i < WL_CFG_MAX_BSS; i++)
+		wl_cfg_bss_mac(cfg, i, cfg->addrs[i].addr);
+	wiphy->addresses = cfg->addrs;
+	wiphy->n_addresses = WL_CFG_MAX_BSS;
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_AP);
 	wiphy->iface_combinations = wl_if_comb;
 	wiphy->n_iface_combinations = ARRAY_SIZE(wl_if_comb);
@@ -977,6 +1129,8 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 	wiphy->flags |= WIPHY_FLAG_HAVE_AP_SME | WIPHY_FLAG_NETNS_OK |
 		WIPHY_FLAG_4ADDR_AP;
 	wiphy->ap_sme_capa = 1;
+	wiphy->mgmt_stypes = wl_mgmt_stypes;
+	wiphy->features |= NL80211_FEATURE_SAE;
 	wiphy->max_ap_assoc_sta = 128;
 	/* sem available_antennas: exigiria set/get_antenna */
 	wiphy->reg_notifier = wl_cfg_reg_notifier;
@@ -997,6 +1151,11 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 		goto err_vif;
 
 	*cfgp = cfg;
+	for (i = 0; i < WL_CFG_MAX_RADIOS; i++)
+		if (!wl_cfgs[i]) {
+			wl_cfgs[i] = cfg;
+			break;
+		}
 	netdev_info(dev, "cfg80211: %s (%s%s)\n", wiphy_name(wiphy),
 		wiphy->bands[NL80211_BAND_2GHZ] ? "2.4 GHz" : "",
 		wiphy->bands[NL80211_BAND_5GHZ] ? "5 GHz" : "");
@@ -1019,10 +1178,14 @@ err_bands:
 void wl_cfg_detach(struct wl_cfg *cfg)
 {
 	struct wiphy *wiphy;
+	int i;
 
 	if (!cfg)
 		return;
 	wiphy = cfg->wiphy;
+	for (i = 0; i < WL_CFG_MAX_RADIOS; i++)
+		if (wl_cfgs[i] == cfg)
+			wl_cfgs[i] = NULL;
 	wiphy_unregister(wiphy);
 	kfree(cfg->vif[0]);
 	kfree(cfg->band2g.channels);
