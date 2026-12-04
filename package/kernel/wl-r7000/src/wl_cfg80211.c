@@ -1250,6 +1250,29 @@ static struct cfg80211_bss *wl_cfg_scan_inform(struct wl_cfg *cfg,
 	return bss;
 }
 
+/*
+ * ndo_stop: o scan da interface tem de ser concluido (aborted) antes do
+ * NETDEV_DOWN do cfg80211.  Senao ele libera o pedido no down e o timeout
+ * daqui chamava cfg80211_scan_done com o pedido ja liberado; o scan_msg
+ * pendente nunca saia e todo scan seguinte dava -EBUSY (cliente que nao
+ * reconecta, hostapd parado em HT_SCAN) ate recarregar o modulo.
+ */
+void wl_cfg_netdev_stop(struct wl_cfg *cfg, struct net_device *dev)
+{
+	struct cfg80211_scan_info info = { .aborted = true };
+
+	if (!cfg)
+		return;
+	cancel_delayed_work_sync(&cfg->scan_work);
+	if (cfg->scan_req && cfg->scan_req->wdev == dev->ieee80211_ptr) {
+		cfg80211_scan_done(cfg->scan_req, &info);
+		cfg->scan_req = NULL;
+	} else if (cfg->scan_req) {
+		/* scan de outra interface: o timeout continua valendo */
+		schedule_delayed_work(&cfg->scan_work, WL_SCAN_TIMEOUT);
+	}
+}
+
 /* diagnostico: estado do scan por radio (cat .../parameters/cfg_state) */
 static int wl_cfg_state_get(char *buf, const struct kernel_param *kp)
 {

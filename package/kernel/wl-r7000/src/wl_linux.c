@@ -514,6 +514,8 @@ static int wl_close(struct net_device *dev)
 	struct wl_if *wlif = dev_wlif(dev);
 	struct wl_info *wl = wlif->wl;
 
+	wl_cfg_netdev_stop(wl->cfg, dev);
+
 	/* so a interface primaria derruba o radio */
 	if (dev != wl->dev)
 		return 0;
