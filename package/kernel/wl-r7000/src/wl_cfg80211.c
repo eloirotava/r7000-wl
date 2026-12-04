@@ -1130,7 +1130,15 @@ static int wl_cfg_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
 		false);
 	if (err)
 		return err;
-	*dbm = (q & 0xff) / 4;
+	*dbm = (q & 0x7f) / 4;
+	/*
+	 * 127 qdBm = sem limite do usuario: a potencia real fica com o CLM do
+	 * pais.  Mostra o maximo regulatorio do canal (o que o iw/LuCI espera)
+	 */
+	if ((q & 0x7f) == 0x7f && wdev && wdev->links[0].ap.chandef.chan &&
+	    wdev->links[0].ap.chandef.chan->max_power)
+		*dbm = min_t(int, *dbm,
+			wdev->links[0].ap.chandef.chan->max_power);
 	return 0;
 }
 
