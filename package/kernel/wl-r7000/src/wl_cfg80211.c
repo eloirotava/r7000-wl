@@ -647,15 +647,13 @@ static int wl_cfg_change_vif(struct wiphy *wiphy, struct net_device *dev,
 	}
 	cfg->sta = type == NL80211_IFTYPE_STATION;
 	/*
-	 * Cliente com carrier enquanto UP; o operstate fica com o supplicant
-	 * (dormant ate conectar).  Sem carrier ele aparece "down" e o
-	 * wifi-scripts (find_reusable_wdev, para FullMAC) o reaproveitava como
-	 * AP: AP e cliente no mesmo radio trocavam a interface entre si.
+	 * Carrier sempre ligado (AP parado ou cliente sem enlace): o operstate
+	 * do cliente fica com o supplicant (dormant ate conectar).  Sem
+	 * carrier a interface aparece "down" e o wifi-scripts
+	 * (find_reusable_wdev, para FullMAC) a reaproveita para outro papel:
+	 * AP e cliente no mesmo radio trocavam a interface entre si.
 	 */
-	if (cfg->sta)
-		netif_carrier_on(dev);
-	else
-		netif_carrier_off(dev);
+	netif_carrier_on(dev);
 	cfg->radio_cfg = false;
 	dev->ieee80211_ptr->iftype = type;
 	return 0;
@@ -868,7 +866,7 @@ static int wl_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	if (!vif || !vif->ap_up)
 		return 0;
 	vif->ap_up = false;
-	netif_carrier_off(dev);
+	/* carrier fica (ver wl_cfg_change_vif): AP parado nao e "down" */
 	if (vif->bsscfg)
 		wl_wpa3_forget(vif->bsscfg);
 	wl_wpa3_del_igtk(dev->dev_addr);
