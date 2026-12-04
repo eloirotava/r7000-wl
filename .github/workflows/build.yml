@@ -79,7 +79,7 @@ jobs:
             grep -n -A25 "config PACKAGE_$p\$" tmp/.config-package.in | head -30
             grep -E "PACKAGE_($p|lua|liblucihttp|ucode|rpcd)" .config | head -20
           done
-          for p in kmod-wl-r7000 kmod-wireguard uhttpd-mod-ucode wifi-scripts libiwinfo block-mount ubi-utils luci-base luci luci-proto-wireguard rpcd-mod-iwinfo; do
+          for p in kmod-wl-r7000 kmod-cfg80211 wpad-mbedtls iw kmod-wireguard uhttpd-mod-ucode wifi-scripts libiwinfo block-mount ubi-utils luci-base luci luci-proto-wireguard rpcd-mod-iwinfo; do
             grep -q "^CONFIG_PACKAGE_$p=y" .config || { echo "falta $p"; exit 1; }
           done
           grep -q "^CONFIG_FSTOOLS_UBIFS_EXTROOT=y" .config || { echo "falta UBIFS_EXTROOT"; exit 1; }
