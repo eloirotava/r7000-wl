@@ -1589,6 +1589,7 @@ static int wl_cfg_external_auth(struct wiphy *wiphy, struct net_device *dev,
 		params->status, !!params->pmkid, cfg->sae_have);
 	if (params->status != WLAN_STATUS_SUCCESS) {
 		cfg->sae = false;
+		if (!(wl_sae_dbg & 8))
 		cfg80211_connect_result(dev, cfg->sta_bssid, NULL, 0, NULL, 0,
 			params->status, GFP_KERNEL);
 		return 0;
@@ -1620,7 +1621,8 @@ void wl_cfg_sta_rx_auth(const u8 *h, unsigned int len)
 {
 	int r;
 
-	if (len < 24 + 6 || get_unaligned_le16(h + 24) != WLAN_AUTH_SAE)
+	if (len < 24 + 6 || get_unaligned_le16(h + 24) != WLAN_AUTH_SAE ||
+	    (wl_sae_dbg & 16))
 		return;
 	for (r = 0; r < WL_CFG_MAX_RADIOS; r++) {
 		struct wl_cfg *cfg = wl_cfgs[r];
