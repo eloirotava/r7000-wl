@@ -22,6 +22,7 @@ struct wl_cfg;
 #define WLC_SCAN_RESULTS		51
 #define WLC_DISASSOC			52
 #define WLC_SET_AUTH			22
+#define WLC_SET_PM			86
 #define WLC_GET_BSS_INFO		136
 #define WLC_DOWN			3
 #define WLC_SET_INFRA			20

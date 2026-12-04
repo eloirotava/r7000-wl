@@ -1385,6 +1385,7 @@ static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 	wl_cfg_radio_cfg(cfg);
 	wl_cfg_ioctl_int(p, WLC_UP, 0);
 	wl_cfg_iovar_int(p, "sup_wpa", 0);
+	wl_cfg_ioctl_int(p, WLC_SET_PM, dev->ieee80211_ptr->ps ? 2 : 0);
 	wl_cfg_ioctl_int(p, WLC_SET_AUTH,
 		sme->auth_type == NL80211_AUTHTYPE_SHARED_KEY ? 1 : 0);
 	wl_cfg_ioctl_int(p, WLC_SET_WSEC, wsec);
@@ -1416,6 +1417,21 @@ static int wl_cfg_disconnect(struct wiphy *wiphy, struct net_device *dev,
 		cfg80211_disconnected(dev, reason_code, NULL, 0, true,
 			GFP_KERNEL);
 	return 0;
+}
+
+/*
+ * Power save do cliente (iw ... set power_save; o cfg80211 aplica o padrao
+ * na conexao).  Ligado = PM_FAST (2), como o brcmfmac: o PM 1 (classico)
+ * que o nucleo usava derrubava a vazao do cliente para poucos Mbit/s.
+ */
+static int wl_cfg_set_power_mgmt(struct wiphy *wiphy, struct net_device *dev,
+	bool enabled, int timeout)
+{
+	struct wl_vif *vif = ndev_to_vif(dev);
+
+	if (!vif || vif->wdev.iftype != NL80211_IFTYPE_STATION)
+		return 0;
+	return wl_cfg_ioctl_int(vif->wlif, WLC_SET_PM, enabled ? 2 : 0);
 }
 
 /* link no ar: entrega o BSS (bss_info do nucleo) e o resultado */
@@ -1496,6 +1512,7 @@ static const struct cfg80211_ops wl_cfg_ops = {
 	.set_default_mgmt_key	= wl_cfg_set_default_mgmt_key,
 	.change_station		= wl_cfg_change_station,
 	.del_station		= wl_cfg_del_station,
+	.set_power_mgmt		= wl_cfg_set_power_mgmt,
 	.get_station		= wl_cfg_get_station,
 	.dump_station		= wl_cfg_dump_station,
 	.get_channel		= wl_cfg_get_channel,
