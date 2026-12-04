@@ -635,34 +635,18 @@ static void wl_cfg_rsn_override(struct wl_vif *vif, const u8 *tail,
 {
 	const u8 *ie = cfg80211_find_ie(WLAN_EID_RSN, tail, tail_len);
 	const u8 *rsnx = cfg80211_find_ie(WLAN_EID_RSNX, tail, tail_len);
-	const u8 *pos, *end;
 	u8 buf[2 * (2 + 255)];
 	size_t len = 0;
 	bool want = false;
-	int n;
 
 	if (!vif->bsscfg)
 		return;
-	if (ie && ie[1] >= 2 + 4) {
-		/* versao(2) grupo(4) n+pares n+akms caps */
-		pos = ie + 2 + 2 + 4;
-		end = ie + 2 + ie[1];
-		if (pos + 2 <= end) {
-			n = get_unaligned_le16(pos);
-			pos += 2 + 4 * n;
-		}
-		if (pos + 2 <= end) {
-			n = get_unaligned_le16(pos);
-			for (pos += 2; n-- > 0 && pos + 4 <= end; pos += 4)
-				if (get_unaligned_be32(pos) == WLAN_AKM_SUITE_SAE)
-					want = true;
-		}
-		/* MFPC/MFPR */
-		if (pos + 2 <= end && (pos[0] & 0xc0))
-			want = true;
-	}
-	/* RSNXE (H2E do SAE etc.): o nucleo nao o conhece; vai junto */
-	if (ie && rsnx)
+	/*
+	 * O beacon/probe resp sempre leva o RSN IE (e o RSNXE) do hostapd: e
+	 * o que ele compara com o do 4-way (msg 3/4).  O do nucleo diferia
+	 * (SAE, MFP, RSNXE; e com WPA2-EAP o cliente saia com IE_DIFFERENT).
+	 */
+	if (ie && ie[1] >= 2 + 4)
 		want = true;
 	if (want) {
 		memcpy(buf, ie, 2 + ie[1]);
