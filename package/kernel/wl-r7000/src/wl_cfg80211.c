@@ -1317,6 +1317,25 @@ void wl_cfg_netdev_stop(struct wl_cfg *cfg, struct net_device *dev)
 	}
 }
 
+/* diagnostico: "radio indice valor" -> iovar "bss" {indice, valor} */
+static int wl_cfg_bss_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int r;
+	s32 v[2];
+
+	if (sscanf(val, "%u %d %d", &r, &v[0], &v[1]) != 3 ||
+	    r >= WL_CFG_MAX_RADIOS || !wl_cfgs[r])
+		return -EINVAL;
+	pr_info("wl cfg: bss_set radio %u idx %d val %d -> %d\n", r, v[0], v[1],
+		wl_cfg_iovar(wl_cfg_primary(wl_cfgs[r]->wl), "bss", v,
+		sizeof(v), true));
+	return 0;
+}
+static const struct kernel_param_ops wl_cfg_bss_set_ops = {
+	.set = wl_cfg_bss_set,
+};
+module_param_cb(bss_set, &wl_cfg_bss_set_ops, NULL, 0200);
+
 /* diagnostico: estado do scan por radio (cat .../parameters/cfg_state) */
 static int wl_cfg_state_get(char *buf, const struct kernel_param *kp)
 {
