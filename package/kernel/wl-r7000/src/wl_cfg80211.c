@@ -64,7 +64,7 @@ static struct wl_cfg *wl_cfgs[WL_CFG_MAX_RADIOS];
 
 static int ccrev = -1;
 module_param(ccrev, int, 0644);
-MODULE_PARM_DESC(ccrev, "revisao do codigo de pais no CLM do wl (-1 = padrao)");
+MODULE_PARM_DESC(ccrev, "revisao do codigo de pais no CLM do wl (-1 = tabela da casca, BR=2)");
 
 /* ---------------- canais e capacidades ---------------- */
 
@@ -293,13 +293,38 @@ static int wl_cfg_bss_updown(struct wl_cfg *cfg, int bssidx, bool up)
 	return wl_cfg_iovar(wl_cfg_primary(cfg->wl), "bss", v, sizeof(v), true);
 }
 
+/*
+ * Revisao do CLM por pais quando o ccrev nao e dado.  A revisao padrao
+ * (0) de alguns paises nao traz os canais/larguras que a tabela
+ * regulatoria do kernel permite: BR/0 recusa 80 MHz no 5 GHz; BR/2 e a
+ * que a configuracao de fabrica do R7000 usa.
+ */
+static const struct {
+	char	cc[3];
+	s8	rev;
+} wl_cfg_ccrevs[] = {
+	{ "BR", 2 },
+};
+
+static s32 wl_cfg_ccrev(const char *cc)
+{
+	int i;
+
+	if (ccrev >= 0)
+		return ccrev;
+	for (i = 0; i < ARRAY_SIZE(wl_cfg_ccrevs); i++)
+		if (!memcmp(wl_cfg_ccrevs[i].cc, cc, 2))
+			return wl_cfg_ccrevs[i].rev;
+	return -1;
+}
+
 static int wl_cfg_apply_country(struct wl_cfg *cfg)
 {
 	struct {
 		char	abbrev[4];
 		s32	rev;
 		char	ccode[4];
-	} c = { .rev = ccrev };
+	} c = { .rev = wl_cfg_ccrev(cfg->country) };
 
 	if (!cfg->country_pending)
 		return 0;
