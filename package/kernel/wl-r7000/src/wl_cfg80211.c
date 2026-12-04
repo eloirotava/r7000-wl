@@ -65,6 +65,8 @@ struct wl_cfg {
 	u16			sae_seq;	/* dedup do rx de Auth */
 	u8			sae_rsn[2 * (2 + 255)];	/* RSN + RSNXE do supplicant */
 	u16			sae_rsn_len;
+	u8			sae_scalar[2][32];	/* Commit: nosso, do AP */
+	u8			sae_have;		/* bits 0/1 */
 	struct delayed_work	sae_work;
 };
 
@@ -1353,6 +1355,9 @@ struct wl_cfg_tx {
 	size_t		len;
 };
 
+static void wl_cfg_sae_scalar(struct wl_cfg *cfg, int who, const u8 *f,
+	size_t len);
+
 static int wl_cfg_mgmt_tx_locked(void *arg)
 {
 	struct wl_cfg_tx *t = arg;
@@ -1373,6 +1378,8 @@ static int wl_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 
 	if (!t.vif || !(t.vif->ap_up || (cfg->sae && t.vif->bsscfg)))
 		return -ENETDOWN;
+	if (cfg->sae && !t.vif->ap_up)
+		wl_cfg_sae_scalar(cfg, 0, params->buf, params->len);
 	err = wl_cfg_locked(cfg->wl, wl_cfg_mgmt_tx_locked, &t);
 	if (err)
 		return err;
@@ -1474,6 +1481,66 @@ static void wl_cfg_sae_work(struct work_struct *work)
 	}
 }
 
+/* escalar do Commit SAE (grupo 19, sem anti-clogging) */
+static void wl_cfg_sae_scalar(struct wl_cfg *cfg, int who, const u8 *f,
+	size_t len)
+{
+	const u8 *b = f + 24;
+	u16 st;
+
+	if (len < 24 + 8 + 32 || get_unaligned_le16(b) != WLAN_AUTH_SAE ||
+	    get_unaligned_le16(b + 2) != 1)
+		return;
+	st = get_unaligned_le16(b + 4);
+	if ((st != 0 && st != 126) || get_unaligned_le16(b + 6) != 19)
+		return;
+	memcpy(cfg->sae_scalar[who], b + 8, 32);
+	cfg->sae_have |= BIT(who);
+}
+
+/*
+ * PMKID do SAE (802.11-2020 12.4.5.4): L((nosso escalar + escalar do AP)
+ * mod r, 0, 128).  O wpa_supplicant nao manda o PMKID no external auth.
+ */
+static bool wl_cfg_sae_pmkid(struct wl_cfg *cfg, u8 *pmkid)
+{
+	static const u8 r[32] = {
+		0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+		0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+	};
+	u8 sum[32];
+	int i, c = 0, ge;
+
+	if (cfg->sae_have != 3)
+		return false;
+	for (i = 31; i >= 0; i--) {
+		c += cfg->sae_scalar[0][i] + cfg->sae_scalar[1][i];
+		sum[i] = c;
+		c >>= 8;
+	}
+	ge = c;
+	for (i = 0; !ge && i < 32; i++) {
+		if (sum[i] != r[i]) {
+			ge = sum[i] > r[i];
+			break;
+		}
+		if (i == 31)
+			ge = 1;
+	}
+	if (ge) {
+		c = 0;
+		for (i = 31; i >= 0; i--) {
+			c = sum[i] - r[i] - c;
+			sum[i] = c;
+			c = c < 0;
+		}
+	}
+	memcpy(pmkid, sum, 16);
+	return true;
+}
+
 /* RSN IE do supplicant com o PMKID do SAE (antes do group mgmt cipher) */
 static size_t wl_cfg_rsn_pmkid(u8 *out, const u8 *ie, const u8 *pmkid)
 {
@@ -1507,14 +1574,14 @@ static int wl_cfg_external_auth(struct wiphy *wiphy, struct net_device *dev,
 {
 	struct wl_cfg *cfg = wiphy_priv(wiphy);
 	struct wl_vif *vif = ndev_to_vif(dev);
-	u8 buf[2 * (2 + 255) + 2 + 16];
+	u8 buf[2 * (2 + 255) + 2 + 16], pmkid[16];
 	const u8 *rsnx;
 	size_t n = 0;
 
 	if (!cfg->sae || !vif)
 		return -EINVAL;
-	netdev_info(dev, "cliente: SAE status %u pmkid %d\n", params->status,
-		!!params->pmkid);
+	netdev_info(dev, "cliente: SAE status %u pmkid %d escalares %u\n",
+		params->status, !!params->pmkid, cfg->sae_have);
 	if (params->status != WLAN_STATUS_SUCCESS) {
 		cfg->sae = false;
 		cfg80211_connect_result(dev, cfg->sta_bssid, NULL, 0, NULL, 0,
@@ -1523,6 +1590,8 @@ static int wl_cfg_external_auth(struct wiphy *wiphy, struct net_device *dev,
 	}
 	if (params->pmkid)
 		n = wl_cfg_rsn_pmkid(buf, cfg->sae_rsn, params->pmkid);
+	else if (wl_cfg_sae_pmkid(cfg, pmkid))
+		n = wl_cfg_rsn_pmkid(buf, cfg->sae_rsn, pmkid);
 	if (!n) {
 		n = cfg->sae_rsn[1] + 2;
 		memcpy(buf, cfg->sae_rsn, n);
@@ -1558,6 +1627,7 @@ void wl_cfg_sta_rx_auth(const u8 *h, unsigned int len)
 		    get_unaligned_le16(h + 22) == cfg->sae_seq)
 			return;
 		cfg->sae_seq = get_unaligned_le16(h + 22);
+		wl_cfg_sae_scalar(cfg, 1, h, len);
 		cfg80211_rx_mgmt(&vif->wdev, cfg->sae_freq, 0, h, len, 0);
 		return;
 	}
@@ -1647,6 +1717,7 @@ static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 		/* join so depois do SAE (external_auth), com o PMKID */
 		memcpy(cfg->sae_join, jp, sizeof(jp));
 		cfg->sae_seq = 0xffff;
+		cfg->sae_have = 0;
 		cfg->sae = true;
 		schedule_delayed_work(&cfg->sae_work, 0);
 		return 0;
