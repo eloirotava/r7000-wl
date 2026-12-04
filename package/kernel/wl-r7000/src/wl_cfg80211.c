@@ -388,6 +388,23 @@ static void wl_cfg_reup(struct wl_cfg *cfg)
 	}
 }
 
+/*
+ * MAC de um BSS com o radio no ar: o nucleo recusa cur_etheraddr e o
+ * hostapd (que poe o BSSID na netdev antes de subir o BSS extra) falhava
+ * com "Failed to add BSS".  Radio em down, troca, e os BSS voltam.
+ */
+int wl_cfg_set_mac(struct wl_cfg *cfg, struct wl_if *wlif, const u8 *mac)
+{
+	u8 ea[ETH_ALEN];
+	int err;
+
+	memcpy(ea, mac, ETH_ALEN);
+	wl_cfg_ioctl_int(wl_cfg_primary(cfg->wl), WLC_DOWN, 0);
+	err = wl_cfg_iovar(wlif, "cur_etheraddr", ea, ETH_ALEN, true);
+	wl_cfg_reup(cfg);
+	return err;
+}
+
 /* ---------------- interfaces ---------------- */
 
 static struct wl_vif *wl_cfg_vif_alloc(struct wl_cfg *cfg, struct wl_if *wlif,

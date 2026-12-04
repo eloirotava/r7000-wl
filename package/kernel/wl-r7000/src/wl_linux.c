@@ -539,6 +539,8 @@ static int wl_set_mac_address(struct net_device *dev, void *addr)
 	err = wlc_iovar_op(wl->wlc, "cur_etheraddr", NULL, 0, sa->sa_data,
 		ETH_ALEN, TRUE, wlif->wlcif);
 	WL_UNLOCK(wl);
+	if (err && wl->cfg)
+		err = wl_cfg_set_mac(wl->cfg, wlif, sa->sa_data);
 	if (err)
 		return -EINVAL;
 

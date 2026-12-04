@@ -169,6 +169,7 @@ void wl_cfg_event(struct wl_cfg *cfg, struct wl_if *wlif,
 int wl_cfg_locked(struct wl_info *wl, int (*fn)(void *arg), void *arg);
 /* bsscfg do nucleo desta interface (ponteiro opaco; chamar com a trava) */
 void *wl_cfg_bsscfg(struct wl_if *wlif);
+int wl_cfg_set_mac(struct wl_cfg *cfg, struct wl_if *wlif, const u8 *mac);
 
 /* ---- SAE/WPA3 (wl_wpa3.c) ---- */
 /* RSN IE (+ RSNXE) do hostapd no beacon/probe resp (len 0 = do nucleo) */
