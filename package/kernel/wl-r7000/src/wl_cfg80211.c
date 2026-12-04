@@ -1367,6 +1367,8 @@ static int wl_cfg_mgmt_tx_locked(void *arg)
 
 	if (!t->vif->bsscfg)
 		return -ENETDOWN;
+	if (!t->vif->ap_up)
+		return wl_wpa3_mgmt_tx_sta(t->vif->bsscfg, t->buf, t->len);
 	return wl_wpa3_mgmt_tx(t->vif->bsscfg, t->buf, t->len);
 }
 
@@ -1700,7 +1702,7 @@ static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 
 	cfg->sta_connected = false;
 	wl_cfg_radio_cfg(cfg);
-	if (sae_chan)	/* os Auth do SAE saem no canal do AP */
+	if (sae_chan && !(wl_sae_dbg & 1))	/* Auth do SAE no canal do AP */
 		wl_cfg_iovar_int(p, "chanspec", wl_cfg_chan_to_cs(sae_chan));
 	wl_cfg_ioctl_int(p, WLC_UP, 0);
 	wl_cfg_iovar_int(p, "sup_wpa", 0);

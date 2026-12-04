@@ -366,7 +366,27 @@ static void wpa3_sae_done(void *bsscfg, const u8 *sta)
 }
 
 /* frame 802.11 completo do hostapd -> ar.  Chamar com a trava do nucleo. */
+/*
+ * sae_dbg (diagnostico do SAE como cliente): bit 0 = nao fixa o canal do
+ * AP antes do SAE; bit 1 = Auth do cliente sem scb (como no AP).
+ */
+unsigned int wl_sae_dbg;
+module_param_named(sae_dbg, wl_sae_dbg, uint, 0644);
+
+static int wl_mgmt_tx(void *bsscfg, const u8 *buf, size_t len, bool sta);
+
 int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len)
+{
+	return wl_mgmt_tx(bsscfg, buf, len, false);
+}
+
+/* cliente sem associacao: o scb do AP vem do nucleo (wlc_scblookup) */
+int wl_wpa3_mgmt_tx_sta(void *bsscfg, const u8 *buf, size_t len)
+{
+	return wl_mgmt_tx(bsscfg, buf, len, !(wl_sae_dbg & 2));
+}
+
+static int wl_mgmt_tx(void *bsscfg, const u8 *buf, size_t len, bool sta)
 {
 	const struct ieee80211_mgmt *m = (const void *)buf;
 	void *wlc = BSSCFG_WLC(bsscfg), *wlcif = BSSCFG_WLCIF(bsscfg);
@@ -389,7 +409,9 @@ int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len)
 		qi = WLCIF_QI(wlcif);
 	if (!qi)
 		return -ENODEV;	/* p fica com o nucleo: nao acontece na pratica */
-	wlc_sendmgmt(wlc, wl_pmf_protect(wlc, ((void **)wlc)[1], p), qi, NULL);
+	wlc_sendmgmt(wlc, wl_pmf_protect(wlc, ((void **)wlc)[1], p), qi,
+		sta && !is_multicast_ether_addr(m->da) ?
+		wlc_scblookup(wlc, bsscfg, m->da) : NULL);
 
 	if (ieee80211_is_auth(m->frame_control) && len >= 24 + 6 &&
 	    le16_to_cpu(m->u.auth.auth_alg) == WLAN_AUTH_SAE_ALG &&
