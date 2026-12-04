@@ -1183,6 +1183,14 @@ static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 	}
 	cfg->scan_req = req;
 	err = wl_cfg_ioctl(p, WLC_SCAN, sp, len);
+	if (err == -EBUSY) {
+		/* scan velho do nucleo (de antes de um down) ainda marcado */
+		wl_cfg_iovar_int(p, "scanabort", 0);
+		err = wl_cfg_ioctl(p, WLC_SCAN, sp, len);
+	}
+	if (err)
+		pr_info("wl cfg: scan sta %d ap %d err %d\n", cfg->sta,
+			wl_cfg_any_ap_up(cfg), err);
 	kfree(sp);
 	if (err) {
 		cfg->scan_req = NULL;
