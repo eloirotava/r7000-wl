@@ -368,6 +368,9 @@ static int wl_cfg_radio_cfg(struct wl_cfg *cfg)
 	wl_cfg_ioctl_int(p, WLC_DOWN, 0);
 	wl_cfg_ioctl_int(p, WLC_SET_AP, !cfg->sta);
 	wl_cfg_iovar_int(p, "apsta", cfg->sta);
+	/* roaming e do supplicant (como no brcmfmac): o do nucleo trocava de
+	 * BSSID e de canal por conta propria, levando junto os APs do apsta */
+	wl_cfg_iovar_int(p, "roam_off", 1);
 	wl_cfg_ioctl_int(p, WLC_SET_INFRA, 1);
 	wl_cfg_iovar_int(p, "pktc", 0);
 	/*
