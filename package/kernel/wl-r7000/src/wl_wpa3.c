@@ -204,9 +204,48 @@ static int wpa3_rsn_build(void *ctx, void *data)
 	return orig_rsn_build(ctx, data);
 }
 
+/*
+ * RSN IE do (Re)Assoc Request do cliente: com SAE, o do wpa_supplicant
+ * (AKM SAE, MFP, PMKID), guardado pela casca no bsscfg do cliente.
+ */
+static wl_iem_calc_fn orig_sta_rsn_calc;
+static wl_iem_build_fn orig_sta_rsn_build;
+
+static int wpa3_sta_rsn_calc(void *ctx, void *data)
+{
+	struct wpa3_bss *b = wpa3_find(IEM_DATA_CFG(data), false);
+
+	if (b && b->rsn_len)
+		return b->rsn_len;
+	return orig_sta_rsn_calc(ctx, data);
+}
+
+static int wpa3_sta_rsn_build(void *ctx, void *data)
+{
+	struct wpa3_bss *b = wpa3_find(IEM_DATA_CFG(data), false);
+
+	if (b && b->rsn_len) {
+		if (IEM_DATA_LEN(data) < b->rsn_len)
+			return -1;
+		memcpy(IEM_DATA_BUF(data), b->rsn, b->rsn_len);
+		return 0;
+	}
+	return orig_sta_rsn_build(ctx, data);
+}
+
 int wlh_wlc_iem_add_build_fn_mft(void *iem, u16 fstbmp, u8 id,
 	wl_iem_calc_fn calc, wl_iem_build_fn build, void *ctx)
 {
+	if (id == WLAN_EID_RSN)
+		pr_info("wl_wpa3: RSN build fst 0x%x %ps\n", fstbmp, build);
+	if (id == WLAN_EID_RSN && (fstbmp & FST_ASSOC_REASSOC_REQ) &&
+	    !(fstbmp & FST_BCN_PRBRSP) &&
+	    (!orig_sta_rsn_build || orig_sta_rsn_build == build)) {
+		orig_sta_rsn_calc = calc;
+		orig_sta_rsn_build = build;
+		calc = wpa3_sta_rsn_calc;
+		build = wpa3_sta_rsn_build;
+	}
 	if (id == WLAN_EID_RSN && fstbmp == FST_BCN_PRBRSP) {
 		/* as mesmas funcoes para todos os radios; ctx e por radio */
 		orig_rsn_calc = calc;

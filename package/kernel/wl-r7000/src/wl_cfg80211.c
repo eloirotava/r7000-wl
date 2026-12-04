@@ -56,6 +56,16 @@ struct wl_cfg {
 	bool			sta_connected;
 	u8			sta_bssid[ETH_ALEN];
 	struct delayed_work	sta_work;	/* delayed: cancel_*_sync nao-GPL */
+	bool			sta_mfp;	/* PMF com o AP (WPA3) */
+	/* SAE como cliente: external auth (o wpa_supplicant faz o SAE) */
+	bool			sae;
+	u8			sae_join[52];	/* WLC_SET_SSID guardado */
+	struct cfg80211_ssid	sae_ssid;
+	u32			sae_freq;
+	u16			sae_seq;	/* dedup do rx de Auth */
+	u8			sae_rsn[2 * (2 + 255)];	/* RSN + RSNXE do supplicant */
+	u16			sae_rsn_len;
+	struct delayed_work	sae_work;
 };
 
 /* radios registrados, para achar o vif pelo bsscfg nos ganchos do nucleo */
@@ -773,6 +783,11 @@ static int wl_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 
 /* ---------------- chaves ---------------- */
 
+static bool wl_cfg_sta_mfp(struct wiphy *wiphy)
+{
+	return ((struct wl_cfg *)wiphy_priv(wiphy))->sta_mfp;
+}
+
 static int wl_cfg_add_key(struct wiphy *wiphy, struct net_device *dev,
 	int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
 	struct key_params *params)
@@ -814,7 +829,9 @@ static int wl_cfg_add_key(struct wiphy *wiphy, struct net_device *dev,
 	if (pairwise && mac_addr) {
 		memcpy(key.ea, mac_addr, ETH_ALEN);
 		/* PMF em software: a PTK tambem cifra a gerencia (wl_wpa3.c) */
-		if (vif->wdev.iftype == NL80211_IFTYPE_AP)
+		if (vif->wdev.iftype == NL80211_IFTYPE_AP ||
+		    (vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+		     wl_cfg_sta_mfp(wiphy)))
 			wl_wpa3_set_ptk(mac_addr, params->key,
 				params->cipher == WLAN_CIPHER_SUITE_CCMP ?
 				params->key_len : 0);
@@ -1354,7 +1371,7 @@ static int wl_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	};
 	int err;
 
-	if (!t.vif || !t.vif->ap_up)
+	if (!t.vif || !(t.vif->ap_up || (cfg->sae && t.vif->bsscfg)))
 		return -ENETDOWN;
 	err = wl_cfg_locked(cfg->wl, wl_cfg_mgmt_tx_locked, &t);
 	if (err)
@@ -1396,6 +1413,156 @@ void wl_cfg_rx_mgmt(void *bsscfg, const u8 *buf, size_t len)
 /* wl_join_params_t: ssid(36) + assoc_params {bssid, bssid_cnt, n, lista} */
 #define WL_JOIN_LEN	(36 + 12 + 2)
 
+/*
+ * ---------------- SAE (WPA3) como cliente ----------------
+ * O nucleo nao tem SAE.  external auth do cfg80211 (como o brcmfmac): o
+ * wpa_supplicant faz Commit/Confirm com Auth via mgmt_tx e recebe os do AP
+ * pelo gancho de rx (wl_cfg_sta_rx_auth).  Concluido, o nucleo associa com
+ * o Auth Open dele e o RSN IE do supplicant com o PMKID do SAE: o caminho
+ * de cache de PMKSA do padrao, que o AP aceita sem novo SAE.
+ */
+static int wl_cfg_sae_prep(struct wl_cfg *cfg, struct cfg80211_connect_params *sme,
+	struct ieee80211_channel **chan)
+{
+	const u8 *rsn = cfg80211_find_ie(WLAN_EID_RSN, sme->ie, sme->ie_len);
+	const u8 *rsnx = cfg80211_find_ie(WLAN_EID_RSNX, sme->ie, sme->ie_len);
+	const u8 *bssid = sme->bssid ? sme->bssid : sme->bssid_hint;
+	struct cfg80211_bss *bss;
+
+	if (!rsn)
+		return -EINVAL;
+	bss = cfg80211_get_bss(cfg->wiphy, sme->channel ? sme->channel :
+		sme->channel_hint, bssid, sme->ssid, sme->ssid_len,
+		IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+	if (!bss)
+		return -ENOENT;
+	*chan = bss->channel;
+	cfg->sae_freq = bss->channel->center_freq;
+	memcpy(cfg->sta_bssid, bss->bssid, ETH_ALEN);
+	cfg80211_put_bss(cfg->wiphy, bss);
+
+	cfg->sae_ssid.ssid_len = sme->ssid_len;
+	memcpy(cfg->sae_ssid.ssid, sme->ssid, sme->ssid_len);
+	memcpy(cfg->sae_rsn, rsn, 2 + rsn[1]);
+	cfg->sae_rsn_len = 2 + rsn[1];
+	if (rsnx) {
+		memcpy(cfg->sae_rsn + cfg->sae_rsn_len, rsnx, 2 + rsnx[1]);
+		cfg->sae_rsn_len += 2 + rsnx[1];
+	}
+	return 0;
+}
+
+static void wl_cfg_sae_work(struct work_struct *work)
+{
+	struct wl_cfg *cfg = container_of(to_delayed_work(work), struct wl_cfg,
+		sae_work);
+	struct cfg80211_external_auth_params ea = {
+		.action = NL80211_EXTERNAL_AUTH_START,
+		.key_mgmt_suite = WLAN_AKM_SUITE_SAE,
+	};
+	struct net_device *dev;
+
+	if (!cfg->sae || !cfg->vif[0])
+		return;
+	dev = wl_cfg_ifdev(cfg->vif[0]->wlif);
+	memcpy(ea.bssid, cfg->sta_bssid, ETH_ALEN);
+	ea.ssid = cfg->sae_ssid;
+	if (cfg80211_external_auth_request(dev, &ea, GFP_KERNEL)) {
+		cfg->sae = false;
+		cfg80211_connect_result(dev, cfg->sta_bssid, NULL, 0, NULL, 0,
+			WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+	}
+}
+
+/* RSN IE do supplicant com o PMKID do SAE (antes do group mgmt cipher) */
+static size_t wl_cfg_rsn_pmkid(u8 *out, const u8 *ie, const u8 *pmkid)
+{
+	const u8 *pos = ie + 2 + 2 + 4, *end = ie + 2 + ie[1];
+	size_t n;
+
+	pos += 2 + 4 * get_unaligned_le16(pos);		/* pares */
+	if (pos + 2 > end)
+		return 0;
+	pos += 2 + 4 * get_unaligned_le16(pos);		/* AKMs */
+	if (pos + 2 > end)
+		return 0;
+	pos += 2;					/* caps */
+	n = pos - ie;
+	memcpy(out, ie, n);
+	put_unaligned_le16(1, out + n);
+	memcpy(out + n + 2, pmkid, 16);
+	n += 2 + 16;
+	if (pos + 2 <= end)				/* PMKIDs velhos */
+		pos += 2 + 16 * get_unaligned_le16(pos);
+	if (pos < end) {				/* group mgmt cipher */
+		memcpy(out + n, pos, end - pos);
+		n += end - pos;
+	}
+	out[1] = n - 2;
+	return n;
+}
+
+static int wl_cfg_external_auth(struct wiphy *wiphy, struct net_device *dev,
+	struct cfg80211_external_auth_params *params)
+{
+	struct wl_cfg *cfg = wiphy_priv(wiphy);
+	struct wl_vif *vif = ndev_to_vif(dev);
+	u8 buf[2 * (2 + 255) + 2 + 16];
+	const u8 *rsnx;
+	size_t n = 0;
+
+	if (!cfg->sae || !vif)
+		return -EINVAL;
+	netdev_info(dev, "cliente: SAE status %u pmkid %d\n", params->status,
+		!!params->pmkid);
+	if (params->status != WLAN_STATUS_SUCCESS) {
+		cfg->sae = false;
+		cfg80211_connect_result(dev, cfg->sta_bssid, NULL, 0, NULL, 0,
+			params->status, GFP_KERNEL);
+		return 0;
+	}
+	if (params->pmkid)
+		n = wl_cfg_rsn_pmkid(buf, cfg->sae_rsn, params->pmkid);
+	if (!n) {
+		n = cfg->sae_rsn[1] + 2;
+		memcpy(buf, cfg->sae_rsn, n);
+	}
+	rsnx = cfg80211_find_ie(WLAN_EID_RSNX, cfg->sae_rsn + 2 +
+		cfg->sae_rsn[1], cfg->sae_rsn_len - 2 - cfg->sae_rsn[1]);
+	if (rsnx) {
+		memcpy(buf + n, rsnx, 2 + rsnx[1]);
+		n += 2 + rsnx[1];
+	}
+	wl_wpa3_set_rsn(vif->bsscfg, buf, n);
+	cfg->sae = false;
+	return wl_cfg_ioctl(vif->wlif, WLC_SET_SSID, cfg->sae_join, WL_JOIN_LEN);
+}
+
+/* gancho de rx (wl_pkt.c, atomico): Auth SAE do AP para o supplicant */
+void wl_cfg_sta_rx_auth(const u8 *h, unsigned int len)
+{
+	int r;
+
+	if (len < 24 + 6 || get_unaligned_le16(h + 24) != WLAN_AUTH_SAE)
+		return;
+	for (r = 0; r < WL_CFG_MAX_RADIOS; r++) {
+		struct wl_cfg *cfg = wl_cfgs[r];
+		struct wl_vif *vif = cfg ? cfg->vif[0] : NULL;
+		struct net_device *dev;
+
+		if (!vif || !cfg->sta || !cfg->sae ||
+		    !ether_addr_equal(h + 10, cfg->sta_bssid))
+			continue;
+		dev = wl_cfg_ifdev(vif->wlif);
+		if (!dev || !ether_addr_equal(h + 4, dev->dev_addr) ||
+		    get_unaligned_le16(h + 22) == cfg->sae_seq)
+			return;
+		cfg->sae_seq = get_unaligned_le16(h + 22);
+		cfg80211_rx_mgmt(&vif->wdev, cfg->sae_freq, 0, h, len, 0);
+		return;
+	}
+}
+
 static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 	struct cfg80211_connect_params *sme)
 {
@@ -1404,6 +1571,8 @@ static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 	struct wl_if *p = wl_cfg_primary(cfg->wl);
 	u32 wsec = 0, wpa_auth = WPA_AUTH_DISABLED, akm;
 	u8 jp[52] = { 0 };
+	struct ieee80211_channel *sae_chan = NULL;
+	bool sae = false;
 	int i;
 
 	if (!vif || !cfg->sta || sme->ssid_len > IEEE80211_MAX_SSID_LEN)
@@ -1438,12 +1607,24 @@ static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 		else if (akm == WLAN_AKM_SUITE_8021X)
 			wpa_auth |= wpa1 ? WPA_AUTH_UNSPECIFIED :
 				WPA2_AUTH_UNSPECIFIED;
-		else
-			return -EOPNOTSUPP;	/* SAE como cliente: ainda nao */
+		else if (akm == WLAN_AKM_SUITE_SAE) {
+			/* para o nucleo e PSK; o SAE e o 4-way sao do supplicant */
+			wpa_auth |= WPA2_AUTH_PSK;
+			sae = true;
+		} else
+			return -EOPNOTSUPP;
 	}
+	if (sae && wl_cfg_sae_prep(cfg, sme, &sae_chan))
+		return -ENOENT;
+	if (!vif->bsscfg)
+		wl_cfg_locked(cfg->wl, wl_cfg_get_bsscfg, vif);
+	cfg->sae = false;
+	cfg->sta_mfp = sme->mfp != NL80211_MFP_NO;
 
 	cfg->sta_connected = false;
 	wl_cfg_radio_cfg(cfg);
+	if (sae_chan)	/* os Auth do SAE saem no canal do AP */
+		wl_cfg_iovar_int(p, "chanspec", wl_cfg_chan_to_cs(sae_chan));
 	wl_cfg_ioctl_int(p, WLC_UP, 0);
 	wl_cfg_iovar_int(p, "sup_wpa", 0);
 	wl_cfg_ioctl_int(p, WLC_SET_PM, dev->ieee80211_ptr->ps ? 2 : 0);
@@ -1462,6 +1643,15 @@ static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 		*(s32 *)(jp + 36 + 8) = 1;
 		*(u16 *)(jp + 36 + 12) = wl_cfg_chan_to_cs(sme->channel);
 	}
+	if (sae) {
+		/* join so depois do SAE (external_auth), com o PMKID */
+		memcpy(cfg->sae_join, jp, sizeof(jp));
+		cfg->sae_seq = 0xffff;
+		cfg->sae = true;
+		schedule_delayed_work(&cfg->sae_work, 0);
+		return 0;
+	}
+	wl_wpa3_set_rsn(vif->bsscfg, NULL, 0);
 	return wl_cfg_ioctl(p, WLC_SET_SSID, jp, WL_JOIN_LEN);
 }
 
@@ -1521,6 +1711,8 @@ static void wl_cfg_sta_work(struct work_struct *work)
 		return;
 	}
 	cfg->sta_connected = true;
+	if (cfg->sta_mfp)
+		wl_wpa3_set_mfp(cfg->sta_bssid, true);
 	netif_carrier_on(dev);
 	cfg80211_connect_bss(dev, cfg->sta_bssid, bss, NULL, 0, NULL, 0,
 		WLAN_STATUS_SUCCESS, GFP_KERNEL, NL80211_TIMEOUT_UNSPECIFIED);
@@ -1560,6 +1752,7 @@ static void wl_cfg_sta_event(struct wl_cfg *cfg, struct net_device *dev,
 
 static const struct cfg80211_ops wl_cfg_ops = {
 	.connect		= wl_cfg_connect,
+	.external_auth		= wl_cfg_external_auth,
 	.disconnect		= wl_cfg_disconnect,
 	.add_virtual_intf	= wl_cfg_add_vif,
 	.del_virtual_intf	= wl_cfg_del_vif,
@@ -1699,6 +1892,7 @@ int wl_cfg_attach(struct wl_info *wl, struct wl_cfg **cfgp)
 	wiphy->features |= NL80211_FEATURE_SAE | NL80211_FEATURE_AP_SCAN;
 	wiphy->max_scan_ssids = 1;
 	INIT_DELAYED_WORK(&cfg->scan_work, wl_cfg_scan_work);
+	INIT_DELAYED_WORK(&cfg->sae_work, wl_cfg_sae_work);
 	INIT_DELAYED_WORK(&cfg->sta_work, wl_cfg_sta_work);
 	wiphy->max_ap_assoc_sta = 128;
 	/* sem available_antennas: exigiria set/get_antenna */
@@ -1754,6 +1948,7 @@ void wl_cfg_detach(struct wl_cfg *cfg)
 	wiphy = cfg->wiphy;
 	cancel_delayed_work_sync(&cfg->scan_work);
 	cancel_delayed_work_sync(&cfg->sta_work);
+	cancel_delayed_work_sync(&cfg->sae_work);
 	if (cfg->scan_req) {
 		struct cfg80211_scan_info info = { .aborted = true };
 

@@ -246,8 +246,15 @@ int wl_wpa3_rx_mgmt(u8 *f, unsigned int len);
  * acontecer nesse pull, olhando o cabecalho 802.11 em r+6.  O pull
  * seguinte (o do PLCP) ve o frame ja sem o bit Protected.
  */
+void wl_cfg_sta_rx_auth(const u8 *h, unsigned int len);
+
 static bool wlh_pmf_try(struct wl_pkt *p, u8 *h, unsigned int len)
 {
+	/* Auth do AP para o SAE do cliente (len inclui o FCS) */
+	if (len >= 24 + 6 + 4 && h[0] == 0xb0 && !(h[1] & 0x40)) {
+		wl_cfg_sta_rx_auth(h, len - 4);
+		return false;
+	}
 	if (len < 24 + 8 + 1 + 8 + 4 || (h[0] & 0x0c) || !(h[1] & 0x40) ||
 	    wl_wpa3_rx_mgmt(h, len) <= 0)
 		return false;
