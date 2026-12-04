@@ -1205,6 +1205,8 @@ static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 		return err;
 	}
 	schedule_delayed_work(&cfg->scan_work, WL_SCAN_TIMEOUT);
+	pr_info("wl cfg: %s scan ini %px %s\n", wiphy_name(wiphy), req,
+		req->wdev && req->wdev->netdev ? req->wdev->netdev->name : "-");
 	return 0;
 }
 
@@ -1248,6 +1250,28 @@ static struct cfg80211_bss *wl_cfg_scan_inform(struct wl_cfg *cfg,
 	return bss;
 }
 
+/* diagnostico: estado do scan por radio (cat .../parameters/cfg_state) */
+static int wl_cfg_state_get(char *buf, const struct kernel_param *kp)
+{
+	int r, n = 0;
+
+	for (r = 0; r < WL_CFG_MAX_RADIOS; r++) {
+		struct wl_cfg *cfg = wl_cfgs[r];
+
+		if (!cfg)
+			continue;
+		n += scnprintf(buf + n, PAGE_SIZE - n,
+			"%s sta %d conn %d scan_req %px pend %d\n",
+			wiphy_name(cfg->wiphy), cfg->sta, cfg->sta_connected,
+			cfg->scan_req, delayed_work_pending(&cfg->scan_work));
+	}
+	return n;
+}
+static const struct kernel_param_ops wl_cfg_state_ops = {
+	.get = wl_cfg_state_get,
+};
+module_param_cb(cfg_state, &wl_cfg_state_ops, NULL, 0444);
+
 static void wl_cfg_scan_work(struct work_struct *work)
 {
 	struct wl_cfg *cfg = container_of(to_delayed_work(work),
@@ -1279,6 +1303,8 @@ static void wl_cfg_scan_work(struct work_struct *work)
 	} else {
 		info.aborted = true;
 	}
+	pr_info("wl cfg: %s scan fim %px ab %d\n", wiphy_name(cfg->wiphy),
+		cfg->scan_req, info.aborted);
 	cfg80211_scan_done(cfg->scan_req, &info);
 	cfg->scan_req = NULL;
 }
