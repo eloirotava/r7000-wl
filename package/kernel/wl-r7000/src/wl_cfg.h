@@ -188,7 +188,6 @@ int wl_wpa3_send_deauth(void *bsscfg, const u8 *da, u16 reason, bool disassoc);
 /* frame 802.11 completo -> ar; com a trava do nucleo */
 int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len);
 int wl_wpa3_mgmt_tx_sta(void *bsscfg, const u8 *buf, size_t len);
-extern unsigned int wl_sae_dbg;
 /* frame de gerencia recebido para o hostapd (wl_cfg80211.c; atomico) */
 void wl_cfg_rx_mgmt(void *bsscfg, const u8 *buf, size_t len);
 

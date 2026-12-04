@@ -363,6 +363,12 @@ static int wl_cfg_radio_cfg(struct wl_cfg *cfg)
 	wl_cfg_ioctl_int(p, WLC_SET_AP, !cfg->sta);
 	wl_cfg_ioctl_int(p, WLC_SET_INFRA, 1);
 	wl_cfg_iovar_int(p, "pktc", 0);
+	/*
+	 * Cliente sem associacao: com MPC o nucleo desliga o radio, e o Auth
+	 * do SAE (mgmt_tx, antes do join) com o chip desligado travava o
+	 * barramento e o SoC inteiro (sem oops; o watchdog reiniciava).
+	 */
+	wl_cfg_iovar_int(p, "mpc", cfg->sta ? 0 : 1);
 	wl_cfg_iovar_int(p, "mbss", cfg->mbss);
 	{
 		/*
@@ -1589,7 +1595,6 @@ static int wl_cfg_external_auth(struct wiphy *wiphy, struct net_device *dev,
 		params->status, !!params->pmkid, cfg->sae_have);
 	if (params->status != WLAN_STATUS_SUCCESS) {
 		cfg->sae = false;
-		if (!(wl_sae_dbg & 8))
 		cfg80211_connect_result(dev, cfg->sta_bssid, NULL, 0, NULL, 0,
 			params->status, GFP_KERNEL);
 		return 0;
@@ -1621,8 +1626,7 @@ void wl_cfg_sta_rx_auth(const u8 *h, unsigned int len)
 {
 	int r;
 
-	if (len < 24 + 6 || get_unaligned_le16(h + 24) != WLAN_AUTH_SAE ||
-	    (wl_sae_dbg & 16))
+	if (len < 24 + 6 || get_unaligned_le16(h + 24) != WLAN_AUTH_SAE)
 		return;
 	for (r = 0; r < WL_CFG_MAX_RADIOS; r++) {
 		struct wl_cfg *cfg = wl_cfgs[r];
@@ -1704,7 +1708,7 @@ static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 
 	cfg->sta_connected = false;
 	wl_cfg_radio_cfg(cfg);
-	if (sae_chan && !(wl_sae_dbg & 1))	/* Auth do SAE no canal do AP */
+	if (sae_chan)	/* os Auth do SAE saem no canal do AP */
 		wl_cfg_iovar_int(p, "chanspec", wl_cfg_chan_to_cs(sae_chan));
 	wl_cfg_ioctl_int(p, WLC_UP, 0);
 	wl_cfg_iovar_int(p, "sup_wpa", 0);
