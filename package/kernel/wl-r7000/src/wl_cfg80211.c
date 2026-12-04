@@ -468,6 +468,69 @@ static void wl_cfg_vif_destructor(struct net_device *dev)
 	kfree(ndev_to_vif(dev));
 }
 
+static struct wireless_dev *wl_cfg_add_sta_swap(struct wl_cfg *cfg,
+	const char *name, struct vif_params *params)
+{
+	struct wl_vif *ap = cfg->vif[0], *sta;
+	struct wl_if *wlif, *pwlif = ap->wlif;
+	struct net_device *ndev, *pdev = wl_cfg_ifdev(pwlif);
+	u8 mac[ETH_ALEN], pmac[ETH_ALEN];
+	int idx, err;
+
+	for (idx = 1; idx < WL_CFG_MAX_BSS; idx++)
+		if (!cfg->vif[idx])
+			break;
+	if (idx == WL_CFG_MAX_BSS)
+		return ERR_PTR(-ENOSPC);
+	if (params && is_valid_ether_addr(params->macaddr))
+		memcpy(mac, params->macaddr, ETH_ALEN);
+	else
+		wl_cfg_bss_mac(cfg, idx, mac);
+	memcpy(pmac, pdev->dev_addr, ETH_ALEN);
+
+	cfg->mbss = true;
+	wl_cfg_radio_cfg(cfg);		/* down: bsscfg novo e MACs */
+	wlif = wl_cfg_vif_create(cfg->wl, idx, name, mac);
+	if (IS_ERR_OR_NULL(wlif))
+		return ERR_PTR(wlif ? PTR_ERR(wlif) : -EIO);
+	sta = wl_cfg_vif_alloc(cfg, wlif, idx, NL80211_IFTYPE_STATION);
+	if (!sta) {
+		wl_cfg_vif_release(wlif);
+		return ERR_PTR(-ENOMEM);
+	}
+	ndev = wl_cfg_ifdev(wlif);
+
+	/* netdev nova -> bsscfg 0 (cliente); a do AP -> bsscfg idx */
+	wl_cfg_swap_dev(pwlif, wlif);
+	sta->wlif = pwlif;
+	sta->bssidx = 0;
+	sta->bsscfg = NULL;
+	ap->wlif = wlif;
+	ap->bssidx = idx;
+	ap->bsscfg = NULL;
+	cfg->vif[0] = sta;
+	cfg->vif[idx] = ap;
+	wl_cfg_iovar(pwlif, "cur_etheraddr", mac, ETH_ALEN, true);
+	wl_cfg_iovar(wlif, "cur_etheraddr", pmac, ETH_ALEN, true);
+	/* ciclo de vida segue o papel: secundaria sai pelo cfg80211 */
+	ndev->needs_free_netdev = false;
+	ndev->priv_destructor = NULL;
+	pdev->needs_free_netdev = true;
+	pdev->priv_destructor = wl_cfg_vif_destructor;
+
+	cfg->sta = true;
+	cfg->radio_cfg = false;
+	err = cfg80211_register_netdevice(ndev);
+	if (err) {
+		netdev_err(pdev, "cliente %s nao registrado (%d)\n", name, err);
+		return ERR_PTR(err);
+	}
+	netif_carrier_on(ndev);
+	netdev_info(ndev, "cliente no bsscfg 0; AP %s no bsscfg %d\n",
+		pdev->name, idx);
+	return &sta->wdev;
+}
+
 static struct wireless_dev *wl_cfg_add_vif(struct wiphy *wiphy,
 	const char *name, unsigned char name_assign_type,
 	enum nl80211_iftype type, struct vif_params *params)
@@ -480,6 +543,15 @@ static struct wireless_dev *wl_cfg_add_vif(struct wiphy *wiphy,
 	u8 mac[ETH_ALEN];
 	int idx, err;
 
+	/*
+	 * Cliente novo com a primaria num AP ainda parado (o hostapd do
+	 * OpenWrt cria o AP primeiro e o deixa parado ate o cliente conectar):
+	 * o cliente fica com o bsscfg 0 e o AP vai para um secundario.
+	 */
+	if (type == NL80211_IFTYPE_STATION && !cfg->sta && cfg->vif[0] &&
+	    cfg->vif[0]->wdev.iftype == NL80211_IFTYPE_AP &&
+	    !cfg->vif[0]->ap_up)
+		return wl_cfg_add_sta_swap(cfg, name, params);
 	if (type != NL80211_IFTYPE_AP)
 		return ERR_PTR(-EOPNOTSUPP);
 

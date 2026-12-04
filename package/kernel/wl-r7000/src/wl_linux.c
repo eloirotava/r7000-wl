@@ -982,6 +982,29 @@ struct wl_if *wl_cfg_primary_prepare(struct wl_info *wl, const char *name)
 	return wl->primary;
 }
 
+/*
+ * Troca as net_devices de dois wl_if (a primaria e um secundario): o
+ * cliente tem de ficar no bsscfg 0 (apsta do nucleo), mas o OpenWrt cria a
+ * interface AP antes (e reaproveita a primaria).  Os flags de cada wl_if
+ * descrevem o papel do bsscfg e ficam; a primaria do driver passa a ser a
+ * net_device que agora esta no bsscfg 0.
+ */
+void wl_cfg_swap_dev(struct wl_if *a, struct wl_if *b)
+{
+	struct wl_info *wl = a->wl;
+	struct net_device *d;
+
+	WL_LOCK(wl);
+	d = a->dev;
+	a->dev = b->dev;
+	b->dev = d;
+	((struct wl_netpriv *)netdev_priv(a->dev))->wlif = a;
+	((struct wl_netpriv *)netdev_priv(b->dev))->wlif = b;
+	a->registered = b->registered = true;
+	wl->dev = wl->primary->dev;
+	WL_UNLOCK(wl);
+}
+
 void wl_cfg_netdev_registered(struct wl_if *wlif, bool registered)
 {
 	struct wl_info *wl = wlif->wl;
