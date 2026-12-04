@@ -1156,8 +1156,16 @@ static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 	int n = min_t(int, req->n_channels, 64), len, i, err;
 	u8 *sp;
 
-	if (cfg->scan_req)
-		return -EBUSY;
+	/*
+	 * O cfg80211 so chama .scan sem scan dele pendente: um scan_req que
+	 * sobrou aqui ja foi encerrado (e liberado) por ele, p.ex. no down da
+	 * interface na troca AP -> cliente.  Nao concluir; so descartar.
+	 */
+	if (cfg->scan_req) {
+		pr_info("wl cfg: scan_req velho descartado\n");
+		cancel_delayed_work(&cfg->scan_work);
+		cfg->scan_req = NULL;
+	}
 	len = WL_SCAN_FIXED + n * sizeof(u16);
 	sp = kzalloc(len, GFP_KERNEL);
 	if (!sp)
