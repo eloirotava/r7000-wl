@@ -28,6 +28,16 @@
 
 #include "wl_abi.h"
 #include "wl_shim.h"
+#include "wl_cfg.h"
+
+/*
+ * cfg80211=1 (padrao): o radio aparece como phy nl80211 e e configurado
+ * pelo hostapd/netifd do OpenWrt (wl_cfg80211.c).  cfg80211=0: modo
+ * antigo, interface wlN crua para o utilitario wl + nas (broadcom.sh).
+ */
+bool wl_cfg80211_mode = true;
+module_param_named(cfg80211, wl_cfg80211_mode, bool, 0444);
+MODULE_PARM_DESC(cfg80211, "registra os radios no cfg80211 (1) ou so o modo wl/nas (0)");
 
 #define WL_DRV_NAME	"wl"
 #define WL_VERSION_STR	"7.14.164.18 (r692288)"
@@ -53,6 +63,9 @@ struct wl_if {
 	struct wl_if		*next;
 	uint			unit;
 	bool			registered;
+	bool			dead;		/* wl_del_if: o nucleo ja largou */
+	bool			work_active;	/* reg_work agendado/rodando (WL_LOCK) */
+	bool			cfg_owned;	/* netdev registrada pelo cfg80211 */
 	struct work_struct	reg_work;
 	char			name[IFNAMSIZ];
 };
@@ -76,30 +89,21 @@ struct wl_info {
 	bool			resched;
 	int			dpc_info;	/* wlc_dpc_info (processed) */
 	struct mutex		perimeter;	/* ioctls que dormem */
+
+	struct wl_cfg		*cfg;		/* NULL no modo wl/nas */
+	struct wl_if		*primary;	/* wl_if do bsscfg 0 */
+	/* wl_cfg_vif_create: a wl_add_if que o nucleo chamar e desta criacao */
+	const char		*cfg_newname;
+	struct wl_if		*cfg_newif;
 };
 
 static uint wl_units;
 
 /*
- * O nucleo binario acessa sk_buff por offset fixo (ABI do kernel 4.4
- * do DD-WRT).  O kernel precisa do patch 990-skbuff-bcm-wl-abi.
+ * O nucleo binario acessa o pacote por offset fixo (ABI do kernel 4.4 do
+ * DD-WRT): ele e o codigo Broadcom trabalham com a imitacao struct wl_pkt
+ * (wl_pkt.h, offsets conferidos la); o sk_buff do kernel fica intacto.
  */
-#define WL_SKB_AT(f, off) \
-	static_assert(offsetof(struct sk_buff, f) == (off), \
-		"sk_buff." #f " fora do offset do nucleo wl")
-WL_SKB_AT(next, 0x00);
-WL_SKB_AT(prev, 0x04);
-WL_SKB_AT(pktc_cb, 0x10);
-WL_SKB_AT(cb, 0x30);
-WL_SKB_AT(ctfpool, 0x70);
-WL_SKB_AT(pktc_flags, 0x74);
-WL_SKB_AT(len, 0x94);
-WL_SKB_AT(data_len, 0x98);
-WL_SKB_AT(priority, 0xb4);
-WL_SKB_AT(tail, 0xdc);
-WL_SKB_AT(end, 0xe0);
-WL_SKB_AT(head, 0xe4);
-WL_SKB_AT(data, 0xe8);
 
 #define WL_LOCK(wl)	spin_lock_bh(&(wl)->lock)
 #define WL_UNLOCK(wl)	spin_unlock_bh(&(wl)->lock)
@@ -191,9 +195,48 @@ void wl_down(struct wl_info *wl)
 	wlc_down(wl->wlc);
 }
 
+/*
+ * wlc_event_t (wlc_event.h; conferido no wl_event do wl_linux.o do DD-WRT):
+ * wl_event_msg_t em ordem do host nos primeiros 48 bytes, depois os
+ * ponteiros addr (+48) e data (+56).
+ */
+#define WLEV_FLAGS(e)		(*(u16 *)((u8 *)(e) + 2))
+#define WLEV_TYPE(e)		(*(u32 *)((u8 *)(e) + 4))
+#define WLEV_STATUS(e)		(*(u32 *)((u8 *)(e) + 8))
+#define WLEV_REASON(e)		(*(u32 *)((u8 *)(e) + 12))
+#define WLEV_DATALEN(e)		(*(u32 *)((u8 *)(e) + 20))
+#define WLEV_ADDR(e)		((u8 *)(e) + 24)
+#define WLEV_BSSCFGIDX(e)	(*((u8 *)(e) + 47))
+#define WLEV_DATA(e)		(*(void **)((u8 *)(e) + 56))
+
+static struct wl_if *wl_find_if(struct wl_info *wl, char *ifname, int bssidx)
+{
+	struct wl_if *wlif;
+
+	for (wlif = wl->iflist; wlif; wlif = wlif->next)
+		if (!wlif->dead && wlif->unit == bssidx)
+			return wlif;
+	for (wlif = wl->iflist; wlif && ifname; wlif = wlif->next)
+		if (!wlif->dead && !strcmp(wlif->name, ifname))
+			return wlif;
+	return NULL;
+}
+
 void wl_event(struct wl_info *wl, char *ifname, wlc_event_t *e)
 {
-	/* TODO: repassar eventos (assoc, mic error...) ao userspace */
+	struct wl_cfg_event ev;
+
+	if (!wl->cfg)
+		return;
+	ev.type = WLEV_TYPE(e);
+	ev.status = WLEV_STATUS(e);
+	ev.reason = WLEV_REASON(e);
+	ev.flags = WLEV_FLAGS(e);
+	ev.addr = WLEV_ADDR(e);
+	ev.data = WLEV_DATA(e);
+	ev.datalen = WLEV_DATALEN(e);
+	ev.bsscfgidx = WLEV_BSSCFGIDX(e);
+	wl_cfg_event(wl->cfg, wl_find_if(wl, ifname, ev.bsscfgidx), &ev);
 }
 
 void wl_event_sync(struct wl_info *wl, char *ifname, wlc_event_t *e)
@@ -211,7 +254,7 @@ void wl_txflowcontrol(struct wl_info *wl, struct wl_if *wlif, bool state,
 {
 	struct net_device *dev = wlif ? wlif->dev : wl->dev;
 
-	if (wlif && !wlif->registered)
+	if (wlif && (!wlif->registered || !dev))
 		return;
 	if (state)
 		netif_tx_stop_all_queues(dev);
@@ -251,14 +294,15 @@ void *wl_get_ifctx(struct wl_info *wl, int ctx_id, struct wl_if *wlif)
 {
 	if (ctx_id != IFCTX_NETDEV)
 		return NULL;
-	return wlif ? wlif->dev : wl->dev;
+	return (wlif && wlif->dev) ? wlif->dev : wl->dev;
 }
 
+/* nome estavel (o OpenWrt renomeia as netdevs no modo cfg80211) */
 char *wl_ifname(struct wl_info *wl, struct wl_if *wlif)
 {
 	if (wlif)
 		return wlif->name;
-	return wl->dev->name;
+	return wl->primary ? wl->primary->name : wl->dev->name;
 }
 
 /* ---------------- timers ---------------- */
@@ -340,19 +384,21 @@ void wl_free_timer(struct wl_info *wl, struct wl_timer *wt)
 void wl_sendup(struct wl_info *wl, struct wl_if *wlif, void *p, int numpkt)
 {
 	struct net_device *dev = wlif ? wlif->dev : wl->dev;
-	struct sk_buff *skb;
+	wl_native_skb *skb;
 	void *next;
 
 	for (; p; p = next) {
 		next = PKTCLINK(p);
 		PKTSETCLINK(p, NULL);
 
-		if (wlif && !wlif->registered) {
+		if (wlif && (!wlif->registered || wlif->dead)) {
 			PKTFREE(wl->osh, p, FALSE);
 			continue;
 		}
 
-		skb = PKTTONATIVE(wl->osh, p);
+		skb = wlp_to_native(PKTTONATIVE(wl->osh, p));
+		if (!skb)
+			continue;
 		skb->dev = dev;
 		skb->protocol = eth_type_trans(skb, dev);
 		dev->stats.rx_packets++;
@@ -361,47 +407,38 @@ void wl_sendup(struct wl_info *wl, struct wl_if *wlif, void *p, int numpkt)
 	}
 }
 
-/*
- * Os campos Broadcom do sk_buff (patch 990) so sao zerados pelo
- * __alloc_skb(): clones (o TCP clona tudo que transmite) e copias saem
- * com lixo, e o osl_pktfree() trataria o pacote como buffer do ctfpool
- * (PKTISFAST) e travaria num ponteiro invalido.  Zera antes de o pacote
- * entrar no nucleo.
- */
-static inline void wl_skb_clear_bcm(struct sk_buff *skb)
-{
-	memset(skb->pktc_cb, 0, sizeof(skb->pktc_cb));
-	memset(skb->ctf_pppoe_cb, 0, sizeof(skb->ctf_pppoe_cb));
-	skb->ctfmap = NULL;
-	skb->bcm_sk = NULL;
-	skb->bcm_dev = NULL;
-	skb->bcm_sp = NULL;
-	skb->ctfpool = NULL;
-	skb->pktc_flags = 0;
-	skb->ctf_ipc_txif = NULL;
-	skb->napt_idx = 0;
-	skb->napt_flags = 0;
-}
-
-static netdev_tx_t wl_start_xmit(struct sk_buff *skb, struct net_device *dev)
+static netdev_tx_t wl_start_xmit(wl_native_skb *skb, struct net_device *dev)
 {
 	struct wl_if *wlif = dev_wlif(dev);
 	struct wl_info *wl = wlif->wl;
+	unsigned int len = skb->len;
+	struct wl_pkt *wp;
 	void *pkt;
 
-	wl_skb_clear_bcm(skb);
+	/* imitacao do pacote; em falha o skb ja foi liberado */
+	wp = wlp_from_native(skb);
+	if (!wp) {
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
 
 	WL_LOCK(wl);
-	pkt = PKTFRMNATIVE(wl->osh, skb);
+	if (wlif->dead) {
+		WL_UNLOCK(wl);
+		wlp_free(wp);
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+	pkt = PKTFRMNATIVE(wl->osh, wp);
 	if (!pkt) {
 		WL_UNLOCK(wl);
-		dev_kfree_skb_any(skb);
+		wlp_free(wp);
 		dev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
 	pktsetprio(pkt, FALSE);
 	dev->stats.tx_packets++;
-	dev->stats.tx_bytes += skb->len;
+	dev->stats.tx_bytes += len;
 	/* o nucleo e dono do pacote a partir daqui, enviado ou nao */
 	wlc_sendpkt(wl->wlc, pkt, wlif->wlcif);
 	WL_UNLOCK(wl);
@@ -475,13 +512,25 @@ static int wl_open(struct net_device *dev)
 static int wl_close(struct net_device *dev)
 {
 	struct wl_if *wlif = dev_wlif(dev);
+	struct wl_if *o;
 	struct wl_info *wl = wlif->wl;
 
-	/* so a interface primaria derruba o radio */
-	if (dev != wl->dev)
-		return 0;
+	wl_cfg_netdev_stop(wl->cfg, dev);
 
 	WL_LOCK(wl);
+	/*
+	 * A ultima interface no ar derruba o radio, seja qual for.  Com AP +
+	 * cliente a primaria e o cliente, e o supplicant a derruba com o AP
+	 * secundario ainda transmitindo: o chip desligado com trafego travava
+	 * o SoC (sem oops; o watchdog reiniciava).
+	 */
+	for (o = wl->iflist; o; o = o->next)
+		if (o != wlif && !o->dead && o->dev && netif_running(o->dev))
+			break;
+	if (o) {
+		WL_UNLOCK(wl);
+		return 0;
+	}
 	wl_down(wl);
 	WL_UNLOCK(wl);
 	tasklet_kill(&wl->dpc_tasklet);
@@ -502,6 +551,8 @@ static int wl_set_mac_address(struct net_device *dev, void *addr)
 	err = wlc_iovar_op(wl->wlc, "cur_etheraddr", NULL, 0, sa->sa_data,
 		ETH_ALEN, TRUE, wlif->wlcif);
 	WL_UNLOCK(wl);
+	if (err && wl->cfg)
+		err = wl_cfg_set_mac(wl->cfg, wlif, sa->sa_data);
 	if (err)
 		return -EINVAL;
 
@@ -640,17 +691,44 @@ static void wl_unlink_if(struct wl_info *wl, struct wl_if *wlif)
 	}
 }
 
-/* interfaces virtuais (BSS extra, WDS): registro fora do WL_LOCK */
+/*
+ * interfaces virtuais (BSS extra, WDS): registro e remocao fora do WL_LOCK
+ * (register/unregister dormem), num work so por interface.  Sem
+ * cancel_work_sync (simbolo GPL): o wl_del_if so agenda se o work nao
+ * estiver ativo, e o work confere o "dead" de novo antes de terminar.
+ */
 static void wl_reg_work(struct work_struct *work)
 {
 	struct wl_if *wlif = container_of(work, struct wl_if, reg_work);
+	struct wl_info *wl = wlif->wl;
+	bool dead;
 
-	if (register_netdev(wlif->dev) == 0)
-		wlif->registered = true;
-	else
-		pr_err("%s: register_netdev falhou\n", wlif->name);
+	WL_LOCK(wl);
+	dead = wlif->dead;
+	WL_UNLOCK(wl);
+
+	if (!dead && !wlif->registered) {
+		if (register_netdev(wlif->dev) == 0)
+			wlif->registered = true;
+		else
+			pr_err("%s: register_netdev falhou\n", wlif->name);
+		WL_LOCK(wl);
+		dead = wlif->dead;
+		if (!dead)
+			wlif->work_active = false;
+		WL_UNLOCK(wl);
+	}
+	if (!dead)
+		return;
+
+	/* ja fora da iflist: ninguem mais referencia a interface */
+	if (wlif->registered)
+		unregister_netdev(wlif->dev);
+	free_netdev(wlif->dev);
+	kfree(wlif);
 }
 
+/* chamado com WL_LOCK */
 struct wl_if *wl_add_if(struct wl_info *wl, struct wlc_if *wlcif, uint unit,
 	struct ether_addr *remote)
 {
@@ -660,18 +738,290 @@ struct wl_if *wl_add_if(struct wl_info *wl, struct wlc_if *wlcif, uint unit,
 	if (!wlif)
 		return NULL;
 	INIT_WORK(&wlif->reg_work, wl_reg_work);
+	if (wl->cfg_newname && !remote) {
+		/* criado pelo wl_cfg_vif_create: quem registra e o cfg80211 */
+		strscpy(wlif->dev->name, wl->cfg_newname, IFNAMSIZ);
+		wlif->cfg_owned = true;
+		wl->cfg_newif = wlif;
+		return wlif;
+	}
+	wlif->work_active = true;
 	schedule_work(&wlif->reg_work);
 	return wlif;
 }
 
+/*
+ * chamado com WL_LOCK (bss -C n down, fim do WDS): o xmit passa a descartar
+ * e a netdev sai no work
+ */
 void wl_del_if(struct wl_info *wl, struct wl_if *wlif)
 {
 	wl_unlink_if(wl, wlif);
-	/*
-	 * chamado com WL_LOCK; o unregister dorme.  TODO: adiar para um
-	 * work como no original.  Por enquanto so a primaria existe.
-	 */
+	wlif->dead = true;
 	wlif->wlcif = NULL;
+	if (wlif->cfg_owned) {
+		/*
+		 * netdev do cfg80211: sai pelo del_virtual_intf; aqui so o
+		 * xmit/rx param.  A wl_if fica orfa (vazamento pequeno e raro:
+		 * o nucleo nao libera bsscfg no uso normal).
+		 */
+		wlif->registered = false;
+		return;
+	}
+	if (!wlif->work_active) {
+		wlif->work_active = true;
+		schedule_work(&wlif->reg_work);
+	}
+}
+
+/* ---------------- fronteira com o cfg80211 (wl_cfg.h) ---------------- */
+
+/*
+ * ioctl do nucleo a partir do cfg80211 (contexto de processo): mesmo
+ * protocolo do SIOCDEVPRIVATE, com buffer de WLC_IOCTL_MAXLEN porque o
+ * nucleo pode escrever alem de len.
+ */
+static int wl_cfg_do_ioctl(struct wl_info *wl, struct wlc_if *wlcif, int cmd,
+	void *buf, int len)
+{
+	size_t alloc = max_t(size_t, len, WLC_IOCTL_MAXLEN_ABI);
+	void *b = kzalloc(alloc, GFP_KERNEL);
+	int bcmerr;
+
+	if (!b)
+		return -ENOMEM;
+	if (buf && len)
+		memcpy(b, buf, len);
+	mutex_lock(&wl->perimeter);
+	WL_LOCK(wl);
+	bcmerr = wlc_ioctl(wl->wlc, cmd, b, len, wlcif);
+	WL_UNLOCK(wl);
+	mutex_unlock(&wl->perimeter);
+	if (buf && len)
+		memcpy(buf, b, len);
+	kfree(b);
+	if (bcmerr)
+		WLPUB_BCMERROR(wl->pub) = bcmerr;
+	return osl_error(bcmerr);
+}
+
+int wl_cfg_locked(struct wl_info *wl, int (*fn)(void *arg), void *arg)
+{
+	int ret;
+
+	mutex_lock(&wl->perimeter);
+	WL_LOCK(wl);
+	ret = fn(arg);
+	WL_UNLOCK(wl);
+	mutex_unlock(&wl->perimeter);
+	return ret;
+}
+
+void *wl_cfg_bsscfg(struct wl_if *wlif)
+{
+	return wlc_bsscfg_find_by_wlcif(wlif->wl->wlc, wlif->wlcif);
+}
+
+int wl_cfg_ioctl(struct wl_if *wlif, int cmd, void *buf, int len)
+{
+	return wl_cfg_do_ioctl(wlif->wl, wlif->wlcif, cmd, buf, len);
+}
+
+int wl_cfg_ioctl_int(struct wl_if *wlif, int cmd, int val)
+{
+	return wl_cfg_ioctl(wlif, cmd, &val, sizeof(val));
+}
+
+/* "nome\0" + dado; no get o resultado volta no inicio do buffer */
+int wl_cfg_iovar(struct wl_if *wlif, const char *name, void *buf, int len,
+	bool set)
+{
+	int nlen = strlen(name) + 1, tot = nlen + len, err;
+	u8 *b;
+
+	if (!set)
+		tot = max(tot, len);
+	b = kzalloc(tot, GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	memcpy(b, name, nlen);
+	if (buf && len)
+		memcpy(b + nlen, buf, len);
+	err = wl_cfg_ioctl(wlif, set ? WLC_SET_VAR : WLC_GET_VAR, b, tot);
+	if (!err && !set && buf)
+		memcpy(buf, b, len);
+	kfree(b);
+	return err;
+}
+
+int wl_cfg_iovar_int(struct wl_if *wlif, const char *name, int val)
+{
+	return wl_cfg_iovar(wlif, name, &val, sizeof(val), true);
+}
+
+/* "bsscfg:nome\0" + int32 indice + dado */
+int wl_cfg_bssiovar(struct wl_info *wl, const char *name, int bssidx,
+	void *buf, int len, bool set)
+{
+	char pfx[48];
+	int nlen, tot, err;
+	s32 idx = bssidx;
+	u8 *b;
+
+	nlen = snprintf(pfx, sizeof(pfx), "bsscfg:%s", name) + 1;
+	tot = nlen + sizeof(idx) + len;
+	b = kzalloc(max(tot, len), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	memcpy(b, pfx, nlen);
+	memcpy(b + nlen, &idx, sizeof(idx));
+	if (buf && len)
+		memcpy(b + nlen + sizeof(idx), buf, len);
+	err = wl_cfg_do_ioctl(wl, wl->primary->wlcif,
+		set ? WLC_SET_VAR : WLC_GET_VAR, b, max(tot, len));
+	if (!err && !set && buf)
+		memcpy(buf, b, len);
+	kfree(b);
+	return err;
+}
+
+struct wl_if *wl_cfg_primary(struct wl_info *wl)
+{
+	return wl->primary;
+}
+
+struct net_device *wl_cfg_ifdev(struct wl_if *wlif)
+{
+	return wlif->dev;
+}
+
+int wl_cfg_ifidx(struct wl_if *wlif)
+{
+	return wlif->unit;
+}
+
+const u8 *wl_cfg_hwaddr(struct wl_info *wl)
+{
+	return WLPUB_CUR_ETHERADDR(wl->pub);
+}
+
+struct device *wl_cfg_device(struct wl_info *wl)
+{
+	return &wl->pdev->dev;
+}
+
+static struct wl_if *wl_find_unit(struct wl_info *wl, int unit)
+{
+	struct wl_if *wlif;
+
+	for (wlif = wl->iflist; wlif; wlif = wlif->next)
+		if (!wlif->dead && wlif->unit == unit)
+			return wlif;
+	return NULL;
+}
+
+/*
+ * BSS extra <bssidx> com o radio em down (o chamador garante): o
+ * "bsscfg:ssid" cria o bsscfg e o nucleo chama wl_add_if; se o bsscfg ja
+ * existia (o nucleo nao libera), so ganha uma net_device nova.
+ */
+struct wl_if *wl_cfg_vif_create(struct wl_info *wl, int bssidx,
+	const char *name, const u8 *mac)
+{
+	struct wl_cfg_ssid ssid = { 0 };
+	struct net_device *dev;
+	struct wl_if *wlif;
+	int err;
+
+	wlif = wl_find_unit(wl, bssidx);
+	if (!wlif) {
+		ssid.len = min_t(size_t, strlen(name), sizeof(ssid.ssid));
+		memcpy(ssid.ssid, name, ssid.len);
+		wl->cfg_newname = name;
+		wl->cfg_newif = NULL;
+		err = wl_cfg_bssiovar(wl, "ssid", bssidx, &ssid, sizeof(ssid),
+			true);
+		wlif = wl->cfg_newif;
+		wl->cfg_newname = NULL;
+		wl->cfg_newif = NULL;
+		if (err || !wlif) {
+			pr_err("wl%d: bsscfg %d nao criado (%d)\n", wl->unit,
+				bssidx, err);
+			return ERR_PTR(err ? err : -EIO);
+		}
+	} else {
+		if (wlif->dev)
+			return ERR_PTR(-EBUSY);
+		dev = alloc_etherdev(sizeof(struct wl_netpriv));
+		if (!dev)
+			return ERR_PTR(-ENOMEM);
+		((struct wl_netpriv *)netdev_priv(dev))->wlif = wlif;
+		dev->netdev_ops = &wl_netdev_ops;
+		dev->ethtool_ops = &wl_ethtool_ops;
+		strscpy(dev->name, name, IFNAMSIZ);
+		WL_LOCK(wl);
+		wlif->dev = dev;
+		wlif->cfg_owned = true;
+		WL_UNLOCK(wl);
+	}
+
+	dev = wlif->dev;
+	SET_NETDEV_DEV(dev, &wl->pdev->dev);
+	eth_hw_addr_set(dev, mac);
+	err = wl_cfg_bssiovar(wl, "cur_etheraddr", bssidx, (void *)mac,
+		ETH_ALEN, true);
+	if (err)
+		pr_warn("wl%d: MAC do bsscfg %d recusado (%d)\n", wl->unit,
+			bssidx, err);
+	return wlif;
+}
+
+/* a net_device vai embora pelo cfg80211 (needs_free_netdev) */
+void wl_cfg_vif_release(struct wl_if *wlif)
+{
+	struct wl_info *wl = wlif->wl;
+
+	WL_LOCK(wl);
+	wlif->registered = false;
+	wlif->dev = NULL;
+	WL_UNLOCK(wl);
+}
+
+struct wl_if *wl_cfg_primary_prepare(struct wl_info *wl, const char *name)
+{
+	return wl->primary;
+}
+
+/*
+ * Troca as net_devices de dois wl_if (a primaria e um secundario): o
+ * cliente tem de ficar no bsscfg 0 (apsta do nucleo), mas o OpenWrt cria a
+ * interface AP antes (e reaproveita a primaria).  Os flags de cada wl_if
+ * descrevem o papel do bsscfg e ficam; a primaria do driver passa a ser a
+ * net_device que agora esta no bsscfg 0.
+ */
+void wl_cfg_swap_dev(struct wl_if *a, struct wl_if *b)
+{
+	struct wl_info *wl = a->wl;
+	struct net_device *d;
+
+	WL_LOCK(wl);
+	d = a->dev;
+	a->dev = b->dev;
+	b->dev = d;
+	((struct wl_netpriv *)netdev_priv(a->dev))->wlif = a;
+	((struct wl_netpriv *)netdev_priv(b->dev))->wlif = b;
+	a->registered = b->registered = true;
+	wl->dev = wl->primary->dev;
+	WL_UNLOCK(wl);
+}
+
+void wl_cfg_netdev_registered(struct wl_if *wlif, bool registered)
+{
+	struct wl_info *wl = wlif->wl;
+
+	WL_LOCK(wl);
+	wlif->registered = registered;
+	WL_UNLOCK(wl);
 }
 
 /* ---------------- probe / remove ---------------- */
@@ -689,12 +1039,29 @@ static void wl_free(struct wl_info *wl)
 	tasklet_kill(&wl->dpc_tasklet);
 
 	while ((wlif = wl->iflist)) {
+		struct net_device *dev = wlif->dev;
+
 		wl->iflist = wlif->next;
-		if (wlif->registered)
-			unregister_netdev(wlif->dev);
-		free_netdev(wlif->dev);
+		if (dev && wlif->cfg_owned) {
+			/* netdev de BSS extra do cfg80211: o unregister libera */
+			if (wlif->registered)
+				unregister_netdev(dev);
+			else
+				free_netdev(dev);
+		} else if (dev) {
+			if (wlif->registered)
+				unregister_netdev(dev);
+			if (dev->ieee80211_ptr)
+				dev->ieee80211_ptr = NULL;
+			free_netdev(dev);
+		}
 		kfree(wlif);
 	}
+	wl->dev = NULL;
+
+	/* depois de todas as netdevs: o wiphy nao pode ter interfaces */
+	wl_cfg_detach(wl->cfg);
+	wl->cfg = NULL;
 
 	if (wl->wlc) {
 		wlc_module_unregister(wl->pub, "linux", wl);
@@ -780,6 +1147,7 @@ static int wl_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	/* wl_alloc_if usou "wl%d" com unit do radio */
 	wl->dev = wlif->dev;
+	wl->primary = wlif;
 
 	wlc_module_register(wl->pub, NULL, "linux", wl, NULL,
 		wl_linux_watchdog, NULL, NULL);
@@ -791,6 +1159,16 @@ static int wl_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_free;
 	}
 	wl->irq_ok = true;
+
+	/* o wiphy vem antes da netdev (ela ja nasce com ieee80211_ptr) */
+	if (wl_cfg80211_mode) {
+		ret = wl_cfg_attach(wl, &wl->cfg);
+		if (ret) {
+			dev_warn(&pdev->dev, "wl%d: cfg80211 falhou (%d), modo wl/nas\n",
+				wl->unit, ret);
+			wl->cfg = NULL;
+		}
+	}
 
 	ret = register_netdev(wl->dev);
 	if (ret)
@@ -848,13 +1226,21 @@ static struct pci_driver wl_pci_driver = {
 
 static int __init wl_module_init(void)
 {
-	return pci_register_driver(&wl_pci_driver);
+	int err = wlp_init();
+
+	if (err)
+		return err;
+	err = pci_register_driver(&wl_pci_driver);
+	if (err)
+		wlp_exit();
+	return err;
 }
 
 static void __exit wl_module_exit(void)
 {
 	pci_unregister_driver(&wl_pci_driver);
 	wl_nvram_free();
+	wlp_exit();
 }
 
 module_init(wl_module_init);

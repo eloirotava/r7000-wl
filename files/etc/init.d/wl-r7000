@@ -1,7 +1,6 @@
 #!/bin/sh /etc/rc.common
 # wl (Broadcom 7.14, BCM4360) no R7000: carrega o driver antes da rede.
-# Os radios sao configurados pelo netifd (/etc/config/wireless, type
-# broadcom) via /lib/netifd/wireless/broadcom.sh.
+# Os radios sao wiphys cfg80211: netifd/hostapd padrao (type mac80211).
 
 START=19
 USE_PROCD=1
@@ -46,7 +45,28 @@ load_wl() {
 			echo "$(basename "$d")" > /sys/bus/pci/drivers/bcma-pci-bridge/unbind ;;
 		esac
 	done
+	# cfg80211 do backports sem modules.d proprio: o wl precisa dele antes
+	for m in compat cfg80211; do
+		grep -q "^$m " /proc/modules || insmod $m || return 1
+	done
 	grep -q '^wl ' /proc/modules || insmod wl || return 1
+	name_ifaces
+}
+
+# a netdev primaria nasce wl0/wl1; o netifd a renomeia para phyN-ap0 no
+# primeiro "wifi up", no mesmo instante em que o hostapd a abre (no boot o
+# 5 GHz falhava com "nl80211 driver initialization failed").  Renomeia antes.
+name_ifaces() {
+	local p n
+	for p in /sys/class/ieee80211/phy*; do
+		[ -e "$p/device/driver" ] || continue
+		case "$(readlink "$p/device/driver")" in */wl) ;; *) continue ;; esac
+		for n in "$p"/device/net/wl*; do
+			[ -e "$n" ] || continue
+			ip link set "$(basename "$n")" name "$(basename "$p")-ap0" ||
+				log "falha ao renomear $(basename "$n")"
+		done
+	done
 }
 
 start_service() {

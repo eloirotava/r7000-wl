@@ -37,6 +37,11 @@ jobs:
       - name: OpenWrt
         run: |
           git clone --depth 1 -b "$OPENWRT_BRANCH" https://github.com/openwrt/openwrt.git openwrt
+          git -C openwrt log -1 --format='%h %cd %s'
+          # o clone deixa tudo com data de agora e o make acharia o toolchain
+          # restaurado do cache mais velho que os fontes (refaria tudo): datas
+          # fixas antigas, so o que a gente copia depois fica "novo"
+          find openwrt -path openwrt/.git -prune -o -exec touch -h -d '2020-01-01 00:00:00' {} +
           cp patches/*.patch openwrt/target/linux/bcm53xx/patches-6.12/
           cp -r files openwrt/files
           sudo apt-get install -y binutils-arm-linux-gnueabi
@@ -54,6 +59,7 @@ jobs:
           # seed so depois dos feeds: o feeds install reescreve o .config e marca
           # como 'not set' o que ainda nao existia (luci-base caia por isso)
           cp ../config.seed .config
+          echo 'CONFIG_CCACHE=y' >> .config
           # libiwinfo com o backend wl (Broadcom) do proprio iwinfo + htmode,
           # center_chan1, survey (o rpcd chama sem checar NULL), scan, canais,
           # potencia e clientes direto nos ioctls do wl (sem wext); release
@@ -78,6 +84,34 @@ jobs:
           done
           grep -q "^CONFIG_FSTOOLS_UBIFS_EXTROOT=y" .config || { echo "falta UBIFS_EXTROOT"; exit 1; }
 
+      - name: Cache do dl
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: dl-${{ env.OPENWRT_BRANCH }}-${{ hashFiles('config.seed') }}
+          restore-keys: dl-${{ env.OPENWRT_BRANCH }}-
+
+      # toolchain e ferramentas do host: o grosso do tempo, nao mudam entre
+      # builds do mesmo branch/alvo
+      - name: Cache do toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-${{ env.OPENWRT_BRANCH }}-bcm53xx-v1
+
+      - name: Cache do ccache
+        uses: actions/cache@v4
+        with:
+          path: openwrt/.ccache
+          key: ccache-${{ env.OPENWRT_BRANCH }}-bcm53xx-${{ github.sha }}
+          restore-keys: ccache-${{ env.OPENWRT_BRANCH }}-bcm53xx-
+
       - name: Download
         run: cd openwrt && make download -j8
 
@@ -97,6 +131,7 @@ jobs:
           $CC -shared -fPIC -O2 -Wall -Wl,-soname,libnvram.so \
             -o openwrt/files/usr/lib/ddwrt/libnvram.so tools/libnvram-shim/nvram.c
           $CC -O2 -Wall -o openwrt/files/usr/sbin/wlcountry tools/wlcountry/wlcountry.c
+          $CC -O2 -Wall -o openwrt/files/usr/sbin/wlbss tools/wlbss/wlbss.c
           # wstunnel soft-float: o BCM4708 nao tem VFP
           rustup target add armv7-unknown-linux-musleabi
           git clone --depth 1 -b v10.6.2 https://github.com/erebe/wstunnel /tmp/wstunnel
@@ -112,14 +147,6 @@ jobs:
             /tmp/wstunnel/target/armv7-unknown-linux-musleabi/release/wstunnel
           file openwrt/files/usr/sbin/* openwrt/files/usr/bin/* openwrt/files/usr/lib/ddwrt/*
 
-      - name: Confere ABI do sk_buff (pahole)
-        run: |
-          VMLINUX=$(ls openwrt/build_dir/target-*/linux-bcm53xx_generic/linux-6.12.*/vmlinux)
-          echo "$VMLINUX"
-          set -o pipefail
-          pahole -C sk_buff "$VMLINUX" | tee skb-pahole.txt
-          python3 scripts/check-skb-abi.py skb-pahole.txt | tee skb-abi.txt
-
       - name: Imagem + SDK
         run: cd openwrt && (make -j$(nproc) IGNORE_ERRORS=m || make -j1 V=s IGNORE_ERRORS=m)
 
@@ -129,11 +156,19 @@ jobs:
         with:
           name: r7000-openwrt
           path: |
-            skb-pahole.txt
-            skb-abi.txt
             openwrt/bin/targets/bcm53xx/generic/*r7000*
             openwrt/bin/targets/bcm53xx/generic/openwrt-sdk-*
+            openwrt/bin/packages/*/base/libiwinfo*
             openwrt/bin/targets/bcm53xx/generic/*.manifest
             openwrt/bin/targets/bcm53xx/generic/packages/kmod-wl-r7000*
             openwrt/build_dir/target-*/linux-bcm53xx_generic/wl-r7000/wl.ko
           if-no-files-found: warn
+
+      # o Post do actions/cache salva os caches depois deste passo: sem espaco
+      # (build_dir/target, bin com o SDK) o tar falha com "No space left on
+      # device" e o toolchain nunca entra no cache
+      - name: Libera disco para os caches
+        if: always()
+        run: |
+          rm -rf openwrt/build_dir/target-* openwrt/bin openwrt/tmp openwrt/logs openwrt/staging_dir/target-*
+          df -h . | tail -1

@@ -53,6 +53,7 @@ extern wlc_pub_t *wlc_pub(void *wlc);
 extern bool wlc_chipmatch(uint16 vendor, uint16 device);
 extern int wlc_up(struct wlc_info *wlc);
 extern uint wlc_down(struct wlc_info *wlc);
+extern void *wlc_bsscfg_find_by_wlcif(struct wlc_info *wlc, struct wlc_if *wlcif);
 extern void wlc_init(struct wlc_info *wlc);
 extern void wlc_reset(struct wlc_info *wlc);
 extern bool wlc_isr(struct wlc_info *wlc, bool *wantdpc);

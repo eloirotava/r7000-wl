@@ -1,0 +1,153 @@
+name: wl-cfg80211
+
+# wl com interface cfg80211 compilado no SDK da imagem que roda no R7000
+# (kernel sem patch).  Sai o wl.ko + o cfg80211 do backports (mesmo SDK) e
+# os pacotes de espaco de usuario (wpad, iw) para testar sem regravar.
+
+on:
+  push:
+    branches: [wl-cfg80211]
+    paths:
+      - 'package/**'
+      - 'scripts/**'
+      - '.github/workflows/wl-cfg.yml'
+  workflow_dispatch:
+    inputs:
+      sdk_run:
+        description: 'run do build.yml cujo artefato traz o SDK'
+        default: '39066971592'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  SDK_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.sdk_run || '39066971592' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gawk gettext libncurses-dev \
+            python3-setuptools rsync unzip zlib1g-dev file wget zstd \
+            binutils-arm-linux-gnueabi
+
+      # SDK com o cfg80211 e o espaco de usuario ja compilados: so muda com o
+      # run do SDK (suba o v2 se mudar a lista de pacotes compilados)
+      - name: Cache do SDK compilado
+        id: sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: sdk
+          key: sdk-cfg80211-v3-${{ env.SDK_RUN }}
+
+      - name: SDK da imagem
+        if: steps.sdk.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$SDK_RUN" -R "$GITHUB_REPOSITORY" -n r7000-openwrt -D art
+          cat art/bin/targets/bcm53xx/generic/*.manifest | grep -E '^kernel ' || true
+          mv art/bin/targets/bcm53xx/generic/openwrt-sdk-*.tar.zst sdk.tar.zst
+          rm -rf art
+          mkdir sdk && tar -I zstd -xf sdk.tar.zst -C sdk --strip-components=1
+
+      - name: Configura cfg80211 + wpad + iw
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          cd sdk
+          ./scripts/feeds update -a
+          ./scripts/feeds install kmod-cfg80211 wpad-mbedtls iw kmod-nf-conntrack
+          make defconfig
+          # o SDK liga todos os kmods/pacotes: so o necessario
+          sed -i -E '/^CONFIG_(ALL(_KMODS|_NONSHARED)?|AUTOREMOVE)=y/d; /^CONFIG_PACKAGE_.*=m$/d' .config
+          cat >> .config <<'EOF'
+          # CONFIG_AUTOREMOVE is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_NONSHARED is not set
+          CONFIG_PACKAGE_kmod-cfg80211=m
+          CONFIG_PACKAGE_wpad-mbedtls=m
+          CONFIG_PACKAGE_iw=m
+          # o wl e 802.11ac: hostapd com ieee80211ac/vht_* (= +@DRIVER_11AC_SUPPORT)
+          CONFIG_DRIVER_11AC_SUPPORT=y
+          EOF
+          sed -i 's/^ *//' .config
+          make defconfig
+          grep -E 'cfg80211|wpad|^CONFIG_PACKAGE_iw' .config
+
+      - name: Compila cfg80211 (backports)
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          cd sdk
+          set -o pipefail
+          make package/mac80211/compile -j$(nproc) 2>&1 | tail -20
+          ls staging_dir/target-*/usr/include/mac80211-backport/backport/ | head
+          find bin -name 'kmod-cfg80211*'
+
+      - name: Compila wpad-mbedtls e iw
+        if: steps.sdk.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          cd sdk
+          make package/hostapd/compile -j$(nproc) 2>&1 | tail -15
+          make package/iw/compile -j$(nproc) 2>&1 | tail -5
+          find bin -name 'wpad*' -o -name 'iw-*' -o -name 'iw_*'
+
+      - uses: actions/cache/save@v4
+        if: steps.sdk.outputs.cache-hit != 'true'
+        with:
+          path: sdk
+          key: ${{ steps.sdk.outputs.cache-primary-key }}
+
+      - name: Arvore Broadcom + nucleo
+        run: |
+          S=package/kernel/wl-r7000/src
+          ./scripts/fetch-brcm.sh $S/brcm
+          mkdir -p $S/core
+          CROSS_COMPILE=arm-linux-gnueabi- ./scripts/prep-core.sh $S/brcm $S/core/wl_core.o
+          rm -rf sdk/package/wl-r7000
+          cp -r package/kernel/wl-r7000 sdk/package/
+
+      - name: Compila kmod-wl-r7000
+        run: |
+          cd sdk
+          grep -q '^CONFIG_PACKAGE_kmod-wl-r7000=m' .config || {
+            echo 'CONFIG_PACKAGE_kmod-wl-r7000=m' >> .config; make defconfig; }
+          set -o pipefail
+          make package/wl-r7000/{clean,compile} V=s -j1 2>&1 | tee ../build.log | tail -60
+
+      - name: Resumo
+        if: always()
+        run: |
+          grep -E 'error:|warning: .*wl_cfg|undefined!|GPL-only|GPL-incompatible' build.log | sort -u | head -80 || true
+          find sdk/build_dir -path '*wl-r7000*' -name wl.ko -exec ls -la {} \;
+          find sdk/bin -name 'kmod-wl-r7000*' -o -name 'kmod-cfg80211*' | xargs -r ls -la
+
+      - name: Junta
+        if: always()
+        run: |
+          mkdir -p out
+          find sdk/build_dir -path '*wl-r7000*' -name wl.ko -exec cp {} out/ \;
+          for m in compat cfg80211; do
+            find sdk/build_dir/target-*/linux-*/mac80211-regular -name "$m.ko" -exec cp {} out/ \; 2>/dev/null
+          done
+          find sdk/bin \( -name 'kmod-wl-r7000*' -o -name 'kmod-cfg80211*' -o -name 'wpad-mbedtls*' -o -name 'hostapd-common*' \
+            -o -name 'iw-*' -o -name 'iw_*' -o -name 'libmbedtls*' -o -name 'libnl-tiny*' \
+            -o -name 'libubox*' -o -name 'libubus*' -o -name 'libucode*' \) -exec cp {} out/ \;
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wl-cfg80211
+          path: |
+            build.log
+            out/
+          if-no-files-found: warn
