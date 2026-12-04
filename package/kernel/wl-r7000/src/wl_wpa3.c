@@ -550,6 +550,9 @@ out:
  * Se o destino usa PMF e o frame deve ser protegido, devolve um pacote
  * novo (cifrado) no lugar de p, que e liberado.  Senao devolve p.
  */
+static void *wl_bip_protect(void *wlc, void *osh, void *p, u8 *h,
+	unsigned int bl);
+
 static void *wl_pmf_protect(void *wlc, void *osh, void *p)
 {
 	u8 nonce[13], aad[22], *h = wlp_data_of(p), *body;
@@ -559,13 +562,15 @@ static void *wl_pmf_protect(void *wlc, void *osh, void *p)
 	void *np;
 	u64 pn;
 
-	if (len < 24 || !wl_pmf_subtype(h[0]) || (h[1] & 0x40) ||
-	    is_multicast_ether_addr(h + 4))
+	if (len < 24 || !wl_pmf_subtype(h[0]) || (h[1] & 0x40))
 		return p;
 	bl = len - 24;
 	if (bl > PMF_BODY_MAX ||
 	    ((h[0] & 0xf0) >= 0xd0 && (!bl || !wl_pmf_robust_cat(h[24]))))
 		return p;
+	/* grupo: BIP (MMIE), sem cifrar */
+	if (is_multicast_ether_addr(h + 4))
+		return wl_bip_protect(wlc, osh, p, h, bl);
 
 	spin_lock_irqsave(&wl_pmf_lock, fl);
 	s = wl_pmf_find(h + 4, false);
@@ -636,4 +641,165 @@ void wlh_wlc_frameaction_ampdu(void *wlc, void *scb, void *hdr, u8 *body,
 			scb, body - (u8 *)hdr, body_len,
 			min(body_len, 12), body);
 	wlc_frameaction_ampdu(wlc, scb, hdr, body, body_len);
+}
+
+/*
+ * ---------------- BIP (gerencia de grupo, 802.11w) ----------------
+ * Deauth/disassoc/Action robusto com destino de grupo leva o MMIE
+ * (BIP-CMAC-128) com a IGTK do hostapd.  AES-CMAC do bcmcrypto.
+ * Usado no wl_pmf_protect (mgmt_tx e ganchos de wlc_sendmgmt).
+ */
+
+extern void aes_cmac_calc(const u8 *data, const size_t data_length,
+	const u8 *mic_key, const size_t key_len, u8 *mic, const size_t mic_len);
+
+#define BIP_MAX		8
+#define MMIE_LEN	18	/* id, len, keyid(2), IPN(6), MIC(8) */
+
+struct wl_bip {
+	bool	used;
+	u8	bss[ETH_ALEN];
+	u16	idx;
+	u8	key[16];
+	u64	ipn;
+};
+
+static struct wl_bip wl_bips[BIP_MAX];
+
+/* bss: endereco do BSS (SA/A3 dos frames do AP); seq: IPN atual (LE) */
+void wl_wpa3_set_igtk(const u8 *bss, u16 idx, const u8 *key, size_t len,
+	const u8 *seq, size_t seq_len)
+{
+	struct wl_bip *b = NULL;
+	unsigned long fl;
+	int i;
+
+	if (len != 16)
+		return;
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	for (i = 0; i < BIP_MAX; i++)
+		if (wl_bips[i].used && ether_addr_equal(wl_bips[i].bss, bss))
+			b = &wl_bips[i];
+	for (i = 0; !b && i < BIP_MAX; i++)
+		if (!wl_bips[i].used)
+			b = &wl_bips[i];
+	if (b) {
+		b->used = true;
+		memcpy(b->bss, bss, ETH_ALEN);
+		b->idx = idx;
+		memcpy(b->key, key, 16);
+		b->ipn = 0;
+		for (i = 0; seq && i < seq_len && i < 6; i++)
+			b->ipn |= (u64)seq[i] << (8 * i);
+	}
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+}
+
+void wl_wpa3_del_igtk(const u8 *bss)
+{
+	unsigned long fl;
+	int i;
+
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	for (i = 0; i < BIP_MAX; i++)
+		if (wl_bips[i].used && ether_addr_equal(wl_bips[i].bss, bss))
+			memset(&wl_bips[i], 0, sizeof(wl_bips[i]));
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+}
+
+/* frame de grupo h (cabecalho + corpo de bl bytes) -> pacote novo com MMIE */
+static void *wl_bip_protect(void *wlc, void *osh, void *p, u8 *h,
+	unsigned int bl)
+{
+	u8 buf[20 + PMF_BODY_MAX + MMIE_LEN], *body, *mmie;
+	struct wl_bip *b = NULL;
+	unsigned long fl;
+	void *np;
+	u64 ipn;
+	u16 idx;
+	u8 key[16];
+	int i;
+
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	for (i = 0; i < BIP_MAX; i++)
+		if (wl_bips[i].used && ether_addr_equal(wl_bips[i].bss, h + 10))
+			b = &wl_bips[i];
+	if (b) {
+		ipn = ++b->ipn;
+		idx = b->idx;
+		memcpy(key, b->key, 16);
+	}
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+	if (!b)
+		return p;
+
+	np = wlc_frame_get_mgmt(wlc, get_unaligned_le16(h), h + 4, h + 10,
+		h + 16, bl + MMIE_LEN, &body);
+	if (!np)
+		return p;
+	memcpy(body, h + 24, bl);
+	mmie = body + bl;
+	mmie[0] = WLAN_EID_MMIE;
+	mmie[1] = 16;
+	put_unaligned_le16(idx, mmie + 2);
+	for (i = 0; i < 6; i++)
+		mmie[4 + i] = ipn >> (8 * i);
+	memset(mmie + 10, 0, 8);
+
+	/* AAD: FC sem retry/pm/moredata, A1 A2 A3; depois o corpo + MMIE */
+	buf[0] = h[0];
+	buf[1] = h[1] & ~(0x08 | 0x10 | 0x20);
+	memcpy(buf + 2, h + 4, 18);
+	memcpy(buf + 20, body, bl + MMIE_LEN);
+	aes_cmac_calc(buf, 20 + bl + MMIE_LEN, key, 16, mmie + 10, 8);
+	memzero_explicit(key, sizeof(key));
+
+	wl_pmf_tx++;
+	if (wpa3_debug)
+		pr_info("wl pmf: bip st 0x%02x idx %u ipn %llu\n", h[0], idx,
+			(unsigned long long)ipn);
+	osl_pktfree(osh, p, false);
+	return np;
+}
+
+/*
+ * deauth/disassoc protegido mandado pela casca: o do nucleo sai em
+ * claro (wlc_senddeauth -> wlc_queue_80211_frag, sem gancho possivel) e o
+ * cliente com PMF o ignora.  da NULL = todos (BIP).
+ */
+int wl_wpa3_send_deauth(void *bsscfg, const u8 *da, u16 reason, bool disassoc)
+{
+	const u8 *bss = (u8 *)bsscfg + 206;
+	struct wl_pmf_sta *st;
+	unsigned long fl;
+	bool ok = false;
+	u8 f[26];
+	int i;
+
+	/* so quando o protegido faz diferenca (senao o do nucleo basta) */
+	spin_lock_irqsave(&wl_pmf_lock, fl);
+	if (da) {
+		st = wl_pmf_find(da, false);
+		ok = st && st->mfp && st->key;
+	} else {
+		for (i = 0; i < BIP_MAX; i++)
+			if (wl_bips[i].used && ether_addr_equal(wl_bips[i].bss, bss))
+				ok = true;
+	}
+	spin_unlock_irqrestore(&wl_pmf_lock, fl);
+	if (!ok)
+		return 0;
+
+	put_unaligned_le16(disassoc ? IEEE80211_STYPE_DISASSOC :
+		IEEE80211_STYPE_DEAUTH, f);
+	put_unaligned_le16(0, f + 2);
+	if (da)
+		memcpy(f + 4, da, ETH_ALEN);
+	else
+		eth_broadcast_addr(f + 4);
+	memcpy(f + 10, bss, ETH_ALEN);
+	memcpy(f + 16, (u8 *)bsscfg + 200, ETH_ALEN);
+	put_unaligned_le16(0, f + 22);
+	put_unaligned_le16(reason, f + 24);
+	return wl_wpa3_mgmt_tx(bsscfg, f, sizeof(f));
 }

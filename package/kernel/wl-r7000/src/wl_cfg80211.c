@@ -106,7 +106,7 @@ static const u32 wl_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_WEP104,
 	WLAN_CIPHER_SUITE_TKIP,
 	WLAN_CIPHER_SUITE_CCMP,
-	/* IGTK do PMF: aceito para o 4-way, BIP no ar ainda nao */
+	/* IGTK do PMF: BIP feito na casca (wl_wpa3.c) */
 	WLAN_CIPHER_SUITE_AES_CMAC,
 };
 
@@ -759,6 +759,7 @@ static int wl_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	netif_carrier_off(dev);
 	if (vif->bsscfg)
 		wl_wpa3_forget(vif->bsscfg);
+	wl_wpa3_del_igtk(dev->dev_addr);
 	vif->bsscfg = NULL;
 	wl_cfg_bss_updown(cfg, vif->bssidx, false);
 	if (!wl_cfg_any_ap_up(cfg)) {
@@ -800,7 +801,10 @@ static int wl_cfg_add_key(struct wiphy *wiphy, struct net_device *dev,
 		key.algo = CRYPTO_ALGO_AES_CCM;
 		break;
 	case WLAN_CIPHER_SUITE_AES_CMAC:
-		/* IGTK: o hostapd a entrega no 4-way; o nucleo nao faz BIP */
+		/* IGTK: o BIP e da casca (wl_wpa3.c), o nucleo nao a conhece */
+		if (vif->wdev.iftype == NL80211_IFTYPE_AP && !pairwise)
+			wl_wpa3_set_igtk(dev->dev_addr, key_idx, params->key,
+				params->key_len, params->seq, params->seq_len);
 		return 0;
 	default:
 		return -EOPNOTSUPP;
@@ -891,6 +895,11 @@ static int wl_cfg_del_station(struct wiphy *wiphy, struct net_device *dev,
 		eth_broadcast_addr(scb.ea);
 	scb.val = params->reason_code ? params->reason_code :
 		WLAN_REASON_DEAUTH_LEAVING;
+	/* PMF: o deauth do nucleo sai em claro; o protegido vai antes */
+	wl_wpa3_send_deauth(vif->bsscfg,
+		params->mac && !is_broadcast_ether_addr(params->mac) ?
+		params->mac : NULL, scb.val,
+		params->subtype == (IEEE80211_STYPE_DISASSOC >> 4));
 	wl_cfg_ioctl(vif->wlif, WLC_SCB_DEAUTHENTICATE_FOR_REASON, &scb,
 		sizeof(scb));
 	return 0;

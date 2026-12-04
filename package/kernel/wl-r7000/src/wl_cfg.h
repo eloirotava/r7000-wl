@@ -177,6 +177,10 @@ void wl_wpa3_forget(void *bsscfg);
 void wl_wpa3_set_ptk(const u8 *ea, const u8 *tk, size_t len);
 void wl_wpa3_set_mfp(const u8 *ea, bool mfp);
 void wl_wpa3_del_sta(const u8 *ea);
+void wl_wpa3_set_igtk(const u8 *bss, u16 idx, const u8 *key, size_t len,
+	const u8 *seq, size_t seq_len);
+void wl_wpa3_del_igtk(const u8 *bss);
+int wl_wpa3_send_deauth(void *bsscfg, const u8 *da, u16 reason, bool disassoc);
 /* frame 802.11 completo -> ar; com a trava do nucleo */
 int wl_wpa3_mgmt_tx(void *bsscfg, const u8 *buf, size_t len);
 /* frame de gerencia recebido para o hostapd (wl_cfg80211.c; atomico) */
