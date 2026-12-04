@@ -67,6 +67,9 @@ struct wl_cfg {
 	u16			sae_rsn_len;
 	u8			sae_scalar[2][32];	/* Commit: nosso, do AP */
 	u8			sae_have;		/* bits 0/1 */
+	/* IEs que foram no Assoc Request (vao no evento de conexao) */
+	u8			sta_req_ie[2 * (2 + 255) + 2 + 16];
+	u16			sta_req_ie_len;
 	struct delayed_work	sae_work;
 };
 
@@ -1603,6 +1606,9 @@ static int wl_cfg_external_auth(struct wiphy *wiphy, struct net_device *dev,
 		n += 2 + rsnx[1];
 	}
 	wl_wpa3_set_rsn(vif->bsscfg, buf, n);
+	/* o supplicant compara o RSN IE da msg 2/4 com o do Assoc Request */
+	memcpy(cfg->sta_req_ie, buf, n);
+	cfg->sta_req_ie_len = n;
 	cfg->sae = false;
 	return wl_cfg_ioctl(vif->wlif, WLC_SET_SSID, cfg->sae_join, WL_JOIN_LEN);
 }
@@ -1689,6 +1695,7 @@ static int wl_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
 	if (!vif->bsscfg)
 		wl_cfg_locked(cfg->wl, wl_cfg_get_bsscfg, vif);
 	cfg->sae = false;
+	cfg->sta_req_ie_len = 0;
 	cfg->sta_mfp = sme->mfp != NL80211_MFP_NO;
 
 	cfg->sta_connected = false;
@@ -1785,7 +1792,9 @@ static void wl_cfg_sta_work(struct work_struct *work)
 	if (cfg->sta_mfp)
 		wl_wpa3_set_mfp(cfg->sta_bssid, true);
 	netif_carrier_on(dev);
-	cfg80211_connect_bss(dev, cfg->sta_bssid, bss, NULL, 0, NULL, 0,
+	cfg80211_connect_bss(dev, cfg->sta_bssid, bss,
+		cfg->sta_req_ie_len ? cfg->sta_req_ie : NULL,
+		cfg->sta_req_ie_len, NULL, 0,
 		WLAN_STATUS_SUCCESS, GFP_KERNEL, NL80211_TIMEOUT_UNSPECIFIED);
 }
 
