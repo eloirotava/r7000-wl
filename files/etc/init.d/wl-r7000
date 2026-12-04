@@ -50,6 +50,23 @@ load_wl() {
 		grep -q "^$m " /proc/modules || insmod $m || return 1
 	done
 	grep -q '^wl ' /proc/modules || insmod wl || return 1
+	name_ifaces
+}
+
+# a netdev primaria nasce wl0/wl1; o netifd a renomeia para phyN-ap0 no
+# primeiro "wifi up", no mesmo instante em que o hostapd a abre (no boot o
+# 5 GHz falhava com "nl80211 driver initialization failed").  Renomeia antes.
+name_ifaces() {
+	local p n
+	for p in /sys/class/ieee80211/phy*; do
+		[ -e "$p/device/driver" ] || continue
+		case "$(readlink "$p/device/driver")" in */wl) ;; *) continue ;; esac
+		for n in "$p"/device/net/wl*; do
+			[ -e "$n" ] || continue
+			ip link set "$(basename "$n")" name "$(basename "$p")-ap0" ||
+				log "falha ao renomear $(basename "$n")"
+		done
+	done
 }
 
 start_service() {
