@@ -1041,10 +1041,14 @@ static void wl_cfg_reg_notifier(struct wiphy *wiphy,
 		return;
 	memcpy(cfg->country, req->alpha2, 2);
 	cfg->country[2] = 0;
-	/* o nucleo so troca de pais com o radio em down: vai no proximo start */
+	/*
+	 * O nucleo so troca de pais com o radio em down: vai no proximo
+	 * start_ap/scan/connect (radio_cfg).  Aplicar aqui caia no meio da
+	 * inicializacao do hostapd no outro radio (no boot o primeiro hostapd
+	 * muda o pais e o 5 GHz falhava com "nl80211 driver initialization
+	 * failed").
+	 */
 	cfg->country_pending = true;
-	if (!wl_cfg_any_ap_up(cfg))
-		wl_cfg_apply_country(cfg);
 }
 
 static int wl_cfg_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
