@@ -1205,8 +1205,6 @@ static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 		return err;
 	}
 	schedule_delayed_work(&cfg->scan_work, WL_SCAN_TIMEOUT);
-	pr_info("wl cfg: %s scan ini %px %s\n", wiphy_name(wiphy), req,
-		req->wdev && req->wdev->netdev ? req->wdev->netdev->name : "-");
 	return 0;
 }
 
@@ -1326,8 +1324,6 @@ static void wl_cfg_scan_work(struct work_struct *work)
 	} else {
 		info.aborted = true;
 	}
-	pr_info("wl cfg: %s scan fim %px ab %d\n", wiphy_name(cfg->wiphy),
-		cfg->scan_req, info.aborted);
 	cfg80211_scan_done(cfg->scan_req, &info);
 	cfg->scan_req = NULL;
 }
