@@ -153,7 +153,7 @@ static const struct ieee80211_iface_limit wl_if_limits[] = {
 
 static const struct ieee80211_iface_combination wl_if_comb[] = {
 	{
-		/* AP e cliente nao convivem (change_vif/add_vif recusam) */
+		/* cliente no primario + APs nos secundarios, num so canal (apsta) */
 		.limits = wl_if_limits,
 		.n_limits = ARRAY_SIZE(wl_if_limits),
 		.max_interfaces = WL_CFG_MAX_BSS,
@@ -359,8 +359,15 @@ static int wl_cfg_radio_cfg(struct wl_cfg *cfg)
 {
 	struct wl_if *p = wl_cfg_primary(cfg->wl);
 
+	if (cfg->sta_connected && cfg->vif[0]) {
+		/* o down derruba a associacao: o supplicant reconecta */
+		cfg->sta_connected = false;
+		cfg80211_disconnected(wl_cfg_ifdev(cfg->vif[0]->wlif),
+			WLAN_REASON_UNSPECIFIED, NULL, 0, true, GFP_KERNEL);
+	}
 	wl_cfg_ioctl_int(p, WLC_DOWN, 0);
 	wl_cfg_ioctl_int(p, WLC_SET_AP, !cfg->sta);
+	wl_cfg_iovar_int(p, "apsta", cfg->sta);
 	wl_cfg_ioctl_int(p, WLC_SET_INFRA, 1);
 	wl_cfg_iovar_int(p, "pktc", 0);
 	/*
@@ -555,21 +562,28 @@ static int wl_cfg_change_vif(struct wiphy *wiphy, struct net_device *dev,
 {
 	struct wl_cfg *cfg = wiphy_priv(wiphy);
 	struct wl_vif *vif = ndev_to_vif(dev);
-	int i;
 
 	if (!vif || (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION))
 		return -EOPNOTSUPP;
 	if (type == NL80211_IFTYPE_STATION) {
-		/* cliente so no primario e sem nenhum outro BSS */
-		if (vif->bssidx != 0)
-			return -EOPNOTSUPP;
-		for (i = 1; i < WL_CFG_MAX_BSS; i++)
-			if (cfg->vif[i])
-				return -EBUSY;
-		if (wl_cfg_any_ap_up(cfg))
+		/*
+		 * Cliente so no primario (bsscfg 0, como no apsta do nucleo); os
+		 * APs ficam nos secundarios, no canal do cliente.
+		 */
+		if (vif->bssidx != 0 || vif->ap_up)
 			return -EBUSY;
 	}
 	cfg->sta = type == NL80211_IFTYPE_STATION;
+	/*
+	 * Cliente com carrier enquanto UP; o operstate fica com o supplicant
+	 * (dormant ate conectar).  Sem carrier ele aparece "down" e o
+	 * wifi-scripts (find_reusable_wdev, para FullMAC) o reaproveitava como
+	 * AP: AP e cliente no mesmo radio trocavam a interface entre si.
+	 */
+	if (cfg->sta)
+		netif_carrier_on(dev);
+	else
+		netif_carrier_off(dev);
 	cfg->radio_cfg = false;
 	dev->ieee80211_ptr->iftype = type;
 	return 0;
@@ -695,8 +709,12 @@ static int wl_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	if (s->ssid_len > IEEE80211_MAX_SSID_LEN)
 		return -EINVAL;
 
-	/* radio: primeira BSS no ar ou mudanca de canal */
-	if (!others || cs != cfg->chanspec || cfg->country_pending) {
+	/*
+	 * radio: primeira BSS no ar ou mudanca de canal.  Com cliente (apsta)
+	 * o radio e o canal sao dele: o AP sobe no canal em uso.
+	 */
+	if (!cfg->sta &&
+	    (!others || cs != cfg->chanspec || cfg->country_pending)) {
 		switch (s->chandef.width) {
 		case NL80211_CHAN_WIDTH_40:
 			cfg->bw_mask = 0x3;
@@ -1749,7 +1767,7 @@ static int wl_cfg_disconnect(struct wiphy *wiphy, struct net_device *dev,
 
 	cfg->sta_connected = false;
 	wl_cfg_ioctl(wl_cfg_primary(cfg->wl), WLC_DISASSOC, NULL, 0);
-	netif_carrier_off(dev);
+	/* carrier fica: o estado do enlace e do supplicant (dormant/up) */
 	if (was)
 		cfg80211_disconnected(dev, reason_code, NULL, 0, true,
 			GFP_KERNEL);
@@ -1825,7 +1843,6 @@ static void wl_cfg_sta_event(struct wl_cfg *cfg, struct net_device *dev,
 	case WLC_E_DISASSOC_IND:
 		if (cfg->sta_connected) {
 			cfg->sta_connected = false;
-			netif_carrier_off(dev);
 			cfg80211_disconnected(dev, ev->reason, NULL, 0, false,
 				GFP_ATOMIC);
 		}
