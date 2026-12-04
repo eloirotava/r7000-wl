@@ -237,7 +237,7 @@ int wlh_wlc_iem_add_build_fn_mft(void *iem, u16 fstbmp, u8 id,
 	wl_iem_calc_fn calc, wl_iem_build_fn build, void *ctx)
 {
 	if (id == WLAN_EID_RSN)
-		pr_info("wl_wpa3: RSN build fst 0x%x %ps\n", fstbmp, build);
+		pr_debug("wl_wpa3: RSN build fst 0x%x %ps\n", fstbmp, build);
 	if (id == WLAN_EID_RSN && (fstbmp & FST_ASSOC_REASSOC_REQ) &&
 	    !(fstbmp & FST_BCN_PRBRSP) &&
 	    (!orig_sta_rsn_build || orig_sta_rsn_build == build)) {

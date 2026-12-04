@@ -1281,7 +1281,7 @@ static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 	 * interface na troca AP -> cliente.  Nao concluir; so descartar.
 	 */
 	if (cfg->scan_req) {
-		pr_info("wl cfg: scan_req velho descartado\n");
+		pr_debug("wl cfg: scan_req velho descartado\n");
 		cancel_delayed_work(&cfg->scan_work);
 		cfg->scan_req = NULL;
 	}
@@ -1316,7 +1316,7 @@ static int wl_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 		err = wl_cfg_ioctl(p, WLC_SCAN, sp, len);
 	}
 	if (err)
-		pr_info("wl cfg: scan sta %d ap %d err %d\n", cfg->sta,
+		pr_debug("wl cfg: scan sta %d ap %d err %d\n", cfg->sta,
 			wl_cfg_any_ap_up(cfg), err);
 	kfree(sp);
 	if (err) {
@@ -1389,47 +1389,6 @@ void wl_cfg_netdev_stop(struct wl_cfg *cfg, struct net_device *dev)
 		schedule_delayed_work(&cfg->scan_work, WL_SCAN_TIMEOUT);
 	}
 }
-
-/* diagnostico: "radio indice valor" -> iovar "bss" {indice, valor} */
-static int wl_cfg_bss_set(const char *val, const struct kernel_param *kp)
-{
-	unsigned int r;
-	s32 v[2];
-
-	if (sscanf(val, "%u %d %d", &r, &v[0], &v[1]) != 3 ||
-	    r >= WL_CFG_MAX_RADIOS || !wl_cfgs[r])
-		return -EINVAL;
-	pr_info("wl cfg: bss_set radio %u idx %d val %d -> %d\n", r, v[0], v[1],
-		wl_cfg_iovar(wl_cfg_primary(wl_cfgs[r]->wl), "bss", v,
-		sizeof(v), true));
-	return 0;
-}
-static const struct kernel_param_ops wl_cfg_bss_set_ops = {
-	.set = wl_cfg_bss_set,
-};
-module_param_cb(bss_set, &wl_cfg_bss_set_ops, NULL, 0200);
-
-/* diagnostico: estado do scan por radio (cat .../parameters/cfg_state) */
-static int wl_cfg_state_get(char *buf, const struct kernel_param *kp)
-{
-	int r, n = 0;
-
-	for (r = 0; r < WL_CFG_MAX_RADIOS; r++) {
-		struct wl_cfg *cfg = wl_cfgs[r];
-
-		if (!cfg)
-			continue;
-		n += scnprintf(buf + n, PAGE_SIZE - n,
-			"%s sta %d conn %d scan_req %px pend %d\n",
-			wiphy_name(cfg->wiphy), cfg->sta, cfg->sta_connected,
-			cfg->scan_req, delayed_work_pending(&cfg->scan_work));
-	}
-	return n;
-}
-static const struct kernel_param_ops wl_cfg_state_ops = {
-	.get = wl_cfg_state_get,
-};
-module_param_cb(cfg_state, &wl_cfg_state_ops, NULL, 0444);
 
 static void wl_cfg_scan_work(struct work_struct *work)
 {
@@ -1701,7 +1660,7 @@ static int wl_cfg_external_auth(struct wiphy *wiphy, struct net_device *dev,
 
 	if (!cfg->sae || !vif)
 		return -EINVAL;
-	netdev_info(dev, "cliente: SAE status %u pmkid %d escalares %u\n",
+	netdev_dbg(dev, "cliente: SAE status %u pmkid %d escalares %u\n",
 		params->status, !!params->pmkid, cfg->sae_have);
 	if (params->status != WLAN_STATUS_SUCCESS) {
 		cfg->sae = false;
@@ -1921,7 +1880,7 @@ static void wl_cfg_sta_event(struct wl_cfg *cfg, struct net_device *dev,
 	const struct wl_cfg_event *ev)
 {
 	if (ev->type == WLC_E_SET_SSID || ev->type == WLC_E_LINK)
-		netdev_info(dev, "cliente: evento %u status %u reason %u flags 0x%x %pM\n",
+		netdev_dbg(dev, "cliente: evento %u status %u reason %u flags 0x%x %pM\n",
 			ev->type, ev->status, ev->reason, ev->flags, ev->addr);
 	switch (ev->type) {
 	case WLC_E_LINK:
